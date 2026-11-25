@@ -1,0 +1,61 @@
+// Package proto defines the wire protocol between the elevator client and daemon:
+// newline-delimited JSON over a unix stream socket, one connection per operation.
+package proto
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+const (
+	OpRequest = "request"
+	OpExec    = "exec"
+
+	FrameStdout = "out"
+	FrameStderr = "err"
+	FrameExit   = "exit"
+	FrameError  = "error"
+
+	// MaxRequestSize bounds a single client request.
+	MaxRequestSize = 1 << 20
+)
+
+// Request is the single message a client sends on a connection.
+type Request struct {
+	Op     string   `json:"op"`
+	Argv   []string `json:"argv,omitempty"`
+	Cwd    string   `json:"cwd,omitempty"`
+	Reason string   `json:"reason,omitempty"`
+	ID     string   `json:"id,omitempty"`
+	Code   string   `json:"code,omitempty"`
+}
+
+// RequestResponse answers an OpRequest.
+type RequestResponse struct {
+	OK    bool   `json:"ok"`
+	ID    string `json:"id,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// Frame is one message of the stream answering an OpExec.
+// The stream ends with a FrameExit or FrameError frame.
+type Frame struct {
+	T     string `json:"t"`
+	D     []byte `json:"d,omitempty"`
+	Code  int    `json:"code,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// SocketPath returns the daemon socket path: $AGENT_ELEVATOR_SOCKET, or
+// $XDG_RUNTIME_DIR/agent-elevator/sock.
+func SocketPath() string {
+	if p := os.Getenv("AGENT_ELEVATOR_SOCKET"); p != "" {
+		return p
+	}
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		dir = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	return filepath.Join(dir, "agent-elevator", "sock")
+}

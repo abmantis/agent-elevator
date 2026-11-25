@@ -1,0 +1,280 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/abmantis/agent-elevator/internal/client"
+	"github.com/abmantis/agent-elevator/internal/proto"
+)
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	// Unix socket paths are limited to ~108 bytes, t.TempDir() can exceed that.
+	dir, err := os.MkdirTemp("", "ae")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func startServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer) {
+	t.Helper()
+	sock := filepath.Join(shortTempDir(t), "run", "sock")
+	t.Setenv("AGENT_ELEVATOR_SOCKET", sock)
+
+	out := &syncBuffer{}
+	cfg := DefaultConfig()
+	cfg.SocketPath = sock
+	cfg.Notify = false
+	cfg.Out = out
+	if mod != nil {
+		mod(&cfg)
+	}
+
+	ln, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Serve(ctx, ln); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return s, out
+}
+
+func (s *Server) codeFor(t *testing.T, id string) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.reqs[id]
+	if !ok {
+		t.Fatalf("request %s not pending", id)
+	}
+	return p.code
+}
+
+func wrongCode(code string) string {
+	if code == "0000" {
+		return "1111"
+	}
+	return "0000"
+}
+
+func waitFor(t *testing.T, out *syncBuffer, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(out.String(), substr) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %q in output:\n%s", substr, out.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSocketPermissions(t *testing.T) {
+	startServer(t, nil)
+	sock := os.Getenv("AGENT_ELEVATOR_SOCKET")
+	for path, want := range map[string]os.FileMode{sock: 0o600, filepath.Dir(sock): 0o700} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Errorf("%s: mode %o, want %o", path, got, want)
+		}
+	}
+	if _, err := Listen(sock); err == nil || !strings.Contains(err.Error(), "already listening") {
+		t.Errorf("second Listen: got %v, want already listening", err)
+	}
+}
+
+func TestRequestAndExec(t *testing.T) {
+	s, out := startServer(t, nil)
+	cwd := shortTempDir(t)
+
+	argv := []string{"sh", "-c", "echo out; echo err >&2; pwd; exit 3"}
+	id, err := client.Request(argv, cwd, "testing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := s.codeFor(t, id)
+	for _, want := range []string{"reason:  testing", "command: sh -c 'echo out; echo err >&2; pwd; exit 3'", "code:    " + code} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("terminal output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exit, err := client.Exec(id, code, &stdout, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit != 3 {
+		t.Errorf("exit code %d, want 3", exit)
+	}
+	wantCwd, _ := filepath.EvalSymlinks(cwd)
+	if got := stdout.String(); got != "out\n"+wantCwd+"\n" {
+		t.Errorf("stdout %q", got)
+	}
+	if got := stderr.String(); got != "err\n" {
+		t.Errorf("stderr %q", got)
+	}
+
+	if _, err := client.Exec(id, code, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+		t.Errorf("reusing code: got %v, want unknown or expired", err)
+	}
+}
+
+func TestRequestValidation(t *testing.T) {
+	startServer(t, nil)
+	if _, err := client.Request([]string{"true"}, "/nonexistent-dir", ""); err == nil {
+		t.Error("nonexistent cwd accepted")
+	}
+	if _, err := client.Request([]string{"true"}, "relative", ""); err == nil {
+		t.Error("relative cwd accepted")
+	}
+	if _, err := client.Request(nil, "/", ""); err == nil {
+		t.Error("empty command accepted")
+	}
+}
+
+func TestStartFailure(t *testing.T) {
+	s, _ := startServer(t, nil)
+	id, err := client.Request([]string{"definitely-not-a-command-xyz"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Exec(id, s.codeFor(t, id), &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "failed to start") {
+		t.Errorf("got %v, want failed to start", err)
+	}
+}
+
+func TestWrongCodeRevokesRequest(t *testing.T) {
+	s, out := startServer(t, nil)
+	id, err := client.Request([]string{"true"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := s.codeFor(t, id)
+	for i := range 3 {
+		_, err := client.Exec(id, wrongCode(code), &bytes.Buffer{}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "wrong code") {
+			t.Fatalf("attempt %d: got %v, want wrong code", i+1, err)
+		}
+	}
+	if !strings.Contains(out.String(), "request revoked") {
+		t.Errorf("terminal output missing revocation:\n%s", out.String())
+	}
+	if _, err := client.Exec(id, code, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+		t.Errorf("correct code after revocation: got %v", err)
+	}
+}
+
+func TestTooManyFailuresDisablesExec(t *testing.T) {
+	s, out := startServer(t, func(c *Config) { c.MaxFailures = 2 })
+	for range 2 {
+		id, err := client.Request([]string{"true"}, "/", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Exec(id, wrongCode(s.codeFor(t, id)), &bytes.Buffer{}, &bytes.Buffer{})
+	}
+	waitFor(t, out, "exec is disabled until the daemon is restarted")
+
+	id, err := client.Request([]string{"true"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Exec(id, s.codeFor(t, id), &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Errorf("got %v, want disabled", err)
+	}
+}
+
+func TestExpiry(t *testing.T) {
+	s, out := startServer(t, func(c *Config) { c.CodeTTL = 50 * time.Millisecond })
+	id, err := client.Request([]string{"true"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := s.codeFor(t, id)
+	waitFor(t, out, id+": expired")
+	if _, err := client.Exec(id, code, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Error("expired request ran")
+	}
+}
+
+func TestTimeout(t *testing.T) {
+	s, _ := startServer(t, func(c *Config) { c.Timeout = 200 * time.Millisecond })
+	id, err := client.Request([]string{"sleep", "30"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	var stderr bytes.Buffer
+	exit, err := client.Exec(id, s.codeFor(t, id), &bytes.Buffer{}, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit != 124 {
+		t.Errorf("exit code %d, want 124", exit)
+	}
+	if !strings.Contains(stderr.String(), "timed out") {
+		t.Errorf("stderr %q", stderr.String())
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %s", d)
+	}
+}
+
+func TestClientDisconnectKillsCommand(t *testing.T) {
+	s, out := startServer(t, nil)
+	id, err := client.Request([]string{"sleep", "30"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", proto.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	json.NewEncoder(conn).Encode(proto.Request{Op: proto.OpExec, ID: id, Code: s.codeFor(t, id)})
+	waitFor(t, out, id+": approved, running")
+	conn.Close()
+	waitFor(t, out, id+": client disconnected")
+}
+
+func TestRejectsOtherUID(t *testing.T) {
+	s, out := startServer(t, nil)
+	s.uid = -1
+	if _, err := client.Request([]string{"true"}, "/", ""); err == nil {
+		t.Error("request from other uid accepted")
+	}
+	waitFor(t, out, "rejected connection from uid")
+}

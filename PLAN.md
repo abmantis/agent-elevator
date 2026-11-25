@@ -1,0 +1,86 @@
+# Agent Elevator – Plan
+
+Lets sandboxed agents (firejail) run commands outside their sandbox, as the same user (not root), gated by a one-time code the user reads from a channel the agent can't see.
+
+## Flow
+
+1. Agent: `elevator request [--reason TEXT] [--cwd DIR] -- argv...` → prints request id, exits.
+2. Daemon (outside sandbox): shows request + 4-digit code in its terminal, sends a desktop notification.
+3. User gives the code to the agent via chat.
+4. Agent: `elevator exec <id> <code>` → daemon runs the stored command, streams stdout/stderr live, client exits with the command's exit code.
+
+## Components
+
+Single static Go binary (`CGO_ENABLED=0`, stdlib only), subcommands:
+
+- `elevator daemon` – foreground, runs in a user terminal outside the sandbox.
+- `elevator request` / `elevator exec` – client, runs inside the sandbox.
+
+Socket: `$XDG_RUNTIME_DIR/agent-elevator/sock` (pathname socket, dir `0700`, socket `0600`). Override with `AGENT_ELEVATOR_SOCKET`.
+
+## Protocol
+
+Newline-delimited JSON over `SOCK_STREAM`, one connection per command.
+
+Requests:
+- `{"op":"request","argv":[...],"cwd":"...","reason":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
+- `{"op":"exec","id":"...","code":"1234"}` → stream of:
+  - `{"t":"out","d":"<base64>"}`
+  - `{"t":"err","d":"<base64>"}`
+  - `{"t":"exit","code":N}` (or `{"t":"error","error":"..."}`)
+
+## Daemon behavior
+
+- Pending request store: id, argv, cwd, reason, peer info, code, created_at, failed attempts.
+- Peer info via `SO_PEERCRED` (host pid even across firejail pid ns): uid, pid, `/proc/<pid>/cmdline`, `/proc/<pid>/cwd`, firejail sandbox name if detectable.
+- Only peers with the daemon's uid are accepted.
+- Request validation: non-empty argv; cwd must be absolute and an existing directory on the host.
+- Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 5 min, max 3 wrong attempts → request deleted.
+- Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each.
+- Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Text: "Only share this code if you want to run this command."
+- All agent-controlled text (argv, cwd, reason, process names, errors) is escaped before display: control chars, bidi/format chars, invalid UTF-8.
+- Notification via `notify-send`: alert only (id, argv), no code. `--notify-code` to include it.
+- Never write codes to logs/files.
+
+## Execution
+
+- Runs the argv stored at request time; exec only sends id + code.
+- No shell; argv exec'd directly.
+- Env: daemon's own environment, nothing from the agent.
+- stdin = `/dev/null`; own process group.
+- Timeout (default 10 min, `--timeout`); on timeout kill process group.
+- Client disconnect (agent tool timeout / Ctrl-C) → kill process group.
+- Daemon shutdown (SIGINT/SIGTERM) → kill running process groups.
+- `elevator exec` exit code: the command's own (128+signal if killed), 124 on timeout, 125 for elevator errors.
+
+## Warnings shown in prompt
+
+- `sh -c` / `bash -c` / other shell interpreters with `-c`.
+- Inline code for interpreters (`python -c`, `perl -e`, `node -e`, ...).
+- For inline code: `base64`, `eval`, download piped into an interpreter.
+- Executable or args that are files writable by the user (`./script.sh`, `python main.py`): agent may modify them between approval and exec (TOCTOU). Writable-by-user over-approximates writable-from-sandbox.
+- Project runners (`make`, `npm`, `cargo`, `nix`, ...) in a writable cwd: same TOCTOU risk via Makefile, package.json, etc.
+- cwd differs from requester's `/proc/<pid>/cwd` (e.g. firejail `private`/`private-tmp`, or `--cwd`).
+
+## Firejail requirements (agent profile)
+
+- `protocol unix,...` (seccomp must allow AF_UNIX).
+- `noblacklist ${RUNUSER}/agent-elevator`, `whitelist ${RUNUSER}/agent-elevator`, `read-only ${RUNUSER}/agent-elevator`.
+- `--net=none` OK (pathname socket).
+- Close code-leak paths:
+  - no X11/Wayland access (`x11 none`, no wayland socket) – else screenshots.
+  - `dbus-user none` – else notification history readable.
+  - `private-tmp` – hide tmux/screen sockets if daemon runs in tmux.
+  - keep default seccomp (blocks ptrace) and pid namespace.
+
+Example snippet: `examples/agent-elevator.inc`.
+
+## Nix
+
+- `flake.nix`: `packages.default` via `buildGoModule` (`vendorHash = null`, `CGO_ENABLED=0`); `notify-send` path baked in via `-ldflags -X` (no wrapper script, so the client stays a standalone static binary); `devShells.default` with `go`, `gopls`, `libnotify`.
+
+## Out of scope (v1)
+
+- Root / sudo.
+- Detach/reattach for long-running commands.
+- MCP frontend.

@@ -1,0 +1,128 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/abmantis/agent-elevator/internal/client"
+	"github.com/abmantis/agent-elevator/internal/daemon"
+	"github.com/abmantis/agent-elevator/internal/proto"
+)
+
+// notifySendPath is set at build time via -ldflags; falls back to PATH lookup.
+var notifySendPath = "notify-send"
+
+const usage = `Agent Elevator: run commands outside the sandbox, approved by the user with a one-time code.
+
+usage:
+  elevator request [--reason TEXT] [--cwd DIR] -- COMMAND [ARGS...]
+      Submit a command for approval and print its request id. Then ask the user
+      for the 4-digit code shown in the Agent Elevator terminal.
+
+  elevator exec ID CODE
+      Run an approved command, streaming its output. Exits with the command's
+      exit code (124: timed out, 125: elevator error).
+
+  elevator daemon [--timeout DURATION] [--no-notify] [--notify-code]
+      Run the approval daemon, outside the sandbox, in a terminal agents can't see.
+
+Commands run as your user, outside the sandbox, without a shell, with the
+daemon's environment.
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+
+	switch os.Args[1] {
+	case "daemon":
+		exitOnError(runDaemon(os.Args[2:]))
+	case "request":
+		exitOnError(runRequest(os.Args[2:]))
+	case "exec":
+		runExec(os.Args[2:])
+	case "-h", "--help", "help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+}
+
+func exitOnError(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "elevator:", err)
+		os.Exit(1)
+	}
+}
+
+func runDaemon(args []string) error {
+	cfg := daemon.DefaultConfig()
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "kill commands running longer than this")
+	noNotify := fs.Bool("no-notify", false, "don't send desktop notifications")
+	fs.BoolVar(&cfg.NotifyCode, "notify-code", false, "include the code in notifications (only if agents can't read them)")
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("daemon: unexpected argument %q", fs.Arg(0))
+	}
+	cfg.Notify = !*noNotify
+	cfg.NotifySendPath = notifySendPath
+	cfg.SocketPath = proto.SocketPath()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return daemon.ListenAndServe(ctx, cfg)
+}
+
+func runRequest(args []string) error {
+	fs := flag.NewFlagSet("request", flag.ExitOnError)
+	reason := fs.String("reason", "", "why the command is needed (shown to the user)")
+	cwd := fs.String("cwd", "", "working directory outside the sandbox (default: current directory)")
+	fs.Parse(args)
+	argv := fs.Args()
+	if len(argv) == 0 {
+		return errors.New("request: missing command; usage: elevator request [--reason TEXT] -- COMMAND [ARGS...]")
+	}
+
+	dir := *cwd
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		dir = wd
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+
+	id, err := client.Request(argv, dir, *reason)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Request %s submitted.\nAsk the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
+	return nil
+}
+
+func runExec(args []string) {
+	if len(args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: elevator exec ID CODE")
+		os.Exit(2)
+	}
+	code, err := client.Exec(args[0], args[1], os.Stdout, os.Stderr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "elevator:", err)
+		os.Exit(125)
+	}
+	os.Exit(code)
+}

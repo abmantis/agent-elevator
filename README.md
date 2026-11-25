@@ -1,0 +1,55 @@
+# Agent Elevator
+
+Lets sandboxed agents run commands outside their sandbox, as your user (not root), once you approve each command by handing the agent a one-time code.
+
+1. The agent runs `elevator request -- some command`.
+2. The daemon, in a terminal the agent can't see, shows the command, where it came from, warnings, and a 4-digit code. A desktop notification tells you a request is waiting.
+3. If you want the command to run, you give the agent the code.
+4. The agent runs `elevator exec <id> <code>`. The daemon runs the command it stored at request time and streams the output back.
+
+## Install
+
+```nix
+# flake inputs
+agent-elevator.url = "github:abmantis/agent-elevator";
+
+# packages
+agent-elevator.packages.${system}.default
+```
+
+Or try it: `nix run github:abmantis/agent-elevator -- daemon`.
+
+## Run the daemon
+
+Outside the sandbox, in a terminal the agents can't read:
+
+```
+elevator daemon [--timeout 10m] [--no-notify] [--notify-code]
+```
+
+The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVATOR_SOCKET`, on both sides).
+
+## Sandbox setup (firejail)
+
+Include [examples/agent-elevator.inc](examples/agent-elevator.inc) in the agent's firejail profile. It exposes the socket directory read-only and closes the ways the agent could read the code: the display (screenshots), the session bus (notification history), and tmux/screen sockets.
+
+## Agent instructions
+
+Add something like this to the agent's instructions:
+
+```markdown
+To run a command outside the sandbox, use `elevator request --reason "<why>" -- <command> [args...]`.
+Then ask the user for the 4-digit code and run `elevator exec <id> <code>`.
+The command runs without a shell; wrap it in `sh -c '...'` only if you need shell features.
+```
+
+## Security model
+
+- The code is the approval. It's bound to one request, single use, expires after 5 minutes, and the request is revoked after 3 wrong codes. After 5 wrong codes in total, exec is disabled until the daemon restarts.
+- The command that runs is the one stored at request time; exec only sends the id and code.
+- Commands run without a shell, with the daemon's environment (nothing from the agent), stdin from `/dev/null`, in their own process group. The group is killed on timeout or if the client disconnects.
+- Only connections from your own uid are accepted. The socket is `0600` in a `0700` directory.
+- Everything the agent controls is escaped before it reaches your terminal, so it can't hide text with terminal escapes or bidi characters.
+- Warnings flag inline scripts, obfuscation, and files the agent might change between approval and execution (scripts, Makefiles, `package.json`, ...). They're hints: read the command.
+
+Exit codes of `elevator exec`: the command's own, `124` on timeout, `125` for elevator errors.
