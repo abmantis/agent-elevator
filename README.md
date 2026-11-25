@@ -24,7 +24,7 @@ Or try it: `nix run github:abmantis/agent-elevator -- daemon`.
 Outside the sandbox, in a terminal the agents can't read:
 
 ```
-elevator daemon [--timeout 10m] [--no-notify] [--notify-code]
+elevator daemon [--timeout 15m] [--no-notify] [--notify-code]
 ```
 
 The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVATOR_SOCKET`, on both sides).

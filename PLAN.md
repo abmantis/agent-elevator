@@ -48,7 +48,7 @@ Requests:
 - No shell; argv exec'd directly.
 - Env: daemon's own environment, nothing from the agent.
 - stdin = `/dev/null`; own process group.
-- Timeout (default 10 min, `--timeout`); on timeout kill process group.
+- Timeout (default 15 min, `--timeout`); on timeout kill process group.
 - Client disconnect (agent tool timeout / Ctrl-C) → kill process group.
 - Daemon shutdown (SIGINT/SIGTERM) → kill running process groups.
 - `elevator exec` exit code: the command's own (128+signal if killed), 124 on timeout, 125 for elevator errors.

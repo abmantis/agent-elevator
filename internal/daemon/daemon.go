@@ -38,7 +38,7 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		Timeout:        10 * time.Minute,
+		Timeout:        15 * time.Minute,
 		CodeTTL:        5 * time.Minute,
 		MaxAttempts:    3,
 		MaxFailures:    5,
