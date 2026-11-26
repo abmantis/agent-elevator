@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -306,4 +308,136 @@ func TestRejectsOtherUID(t *testing.T) {
 		t.Error("request from other uid accepted")
 	}
 	waitFor(t, out, "rejected connection from uid")
+}
+
+// fakeNotify installs fake notify-send and wl-copy scripts and turns
+// notifications on. notify-send records its args, prints "copy" once the test
+// calls click, and on SIGINT logs "closed" and prints "copy" anyway, like a
+// click racing with the request leaving pending. wl-copy records its args and
+// stdin.
+func fakeNotify(t *testing.T, c *Config, dir string) (click func()) {
+	t.Helper()
+	scripts := map[string]string{
+		"notify-send": `#!/bin/sh
+d=$(dirname "$0")
+trap 'echo closed >>"$d/notify.log"; echo copy; exit 0' INT
+printf '%s\0' "$@" >"$d/notify.tmp" && mv "$d/notify.tmp" "$d/notify.args"
+while [ ! -e "$d/click" ]; do sleep 0.01; done
+echo copy
+`,
+		"wl-copy": `#!/bin/sh
+d=$(dirname "$0")
+printf '%s\0' "$@" >"$d/wl-copy.args"
+cat >"$d/clipboard"
+`,
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Notify = true
+	c.NotifySendPath = filepath.Join(dir, "notify-send")
+	c.WlCopyPath = filepath.Join(dir, "wl-copy")
+	return func() { os.WriteFile(filepath.Join(dir, "click"), nil, 0o644) }
+}
+
+func waitForFile(t *testing.T, path string) []byte {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			return b
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func nulArgs(b []byte) []string {
+	return strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
+}
+
+func TestNotifyCopy(t *testing.T) {
+	for _, notifyCode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("NotifyCode=%v", notifyCode), func(t *testing.T) {
+			dir := shortTempDir(t)
+			var click func()
+			s, out := startServer(t, func(c *Config) {
+				click = fakeNotify(t, c, dir)
+				c.NotifyCode = notifyCode
+			})
+			id, err := client.Request([]string{"true"}, "/", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			code := s.codeFor(t, id)
+
+			args := nulArgs(waitForFile(t, filepath.Join(dir, "notify.args")))
+			var label string
+			for _, a := range args {
+				if l, ok := strings.CutPrefix(a, "--action=copy="); ok {
+					label = l
+				}
+			}
+			body := args[len(args)-1]
+			if notifyCode {
+				if label != "Copy "+code || !strings.Contains(body, "code: "+code) {
+					t.Errorf("label %q, body %q: want the code in both", label, body)
+				}
+			} else {
+				if label != "Copy code" || strings.ContainsAny(label, "0123456789") || strings.Contains(body, "code:") {
+					t.Errorf("label %q, body %q: want no code", label, body)
+				}
+			}
+
+			click()
+			waitFor(t, out, id+": code copied to clipboard")
+			if got, _ := os.ReadFile(filepath.Join(dir, "clipboard")); string(got) != code {
+				t.Errorf("copied %q, want %q", got, code)
+			}
+			wlArgs := nulArgs(waitForFile(t, filepath.Join(dir, "wl-copy.args")))
+			if !slices.Contains(wlArgs, "--sensitive") || slices.Contains(wlArgs, code) {
+				t.Errorf("wl-copy args %q", wlArgs)
+			}
+		})
+	}
+}
+
+func TestNotifyStopsWhenNotPending(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, s *Server, id string) error
+	}{
+		{"redeemed", func(t *testing.T, s *Server, id string) error {
+			_, err := client.Exec(id, s.codeFor(t, id), &bytes.Buffer{}, &bytes.Buffer{})
+			return err
+		}},
+		{"cancelled", func(t *testing.T, s *Server, id string) error { return client.Cancel(id) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := shortTempDir(t)
+			s, out := startServer(t, func(c *Config) { fakeNotify(t, c, dir) })
+			id, err := client.Request([]string{"true"}, "/", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForFile(t, filepath.Join(dir, "notify.args"))
+
+			if err := tc.end(t, s, id); err != nil {
+				t.Fatal(err)
+			}
+			// notify-send is interrupted, and its late "copy" is ignored.
+			waitFor(t, out, id+": copy ignored: request no longer pending")
+			if log, _ := os.ReadFile(filepath.Join(dir, "notify.log")); string(log) != "closed\n" {
+				t.Errorf("notify.log %q, want closed", log)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "clipboard")); err == nil {
+				t.Error("code copied after the request was no longer pending")
+			}
+		})
+	}
 }

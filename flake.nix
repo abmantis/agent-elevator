@@ -25,6 +25,7 @@
             "-s"
             "-w"
             "-X main.notifySendPath=${pkgs.libnotify}/bin/notify-send"
+            "-X main.wlCopyPath=${pkgs.wl-clipboard}/bin/wl-copy"
           ];
 
           meta = {
@@ -45,6 +46,7 @@
             go
             gopls
             libnotify
+            wl-clipboard
           ];
         };
       }

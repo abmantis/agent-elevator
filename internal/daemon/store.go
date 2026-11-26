@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -25,9 +26,12 @@ type pending struct {
 	expires  time.Time
 	attempts int
 	timer    *time.Timer
+	// ctx is done once the request is no longer pending or the daemon stops.
+	ctx  context.Context
+	stop context.CancelFunc
 }
 
-func (s *Server) add(req proto.Request, pr peer) *pending {
+func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
 	p := &pending{
 		code:     randomCode(),
 		argv:     req.Argv,
@@ -37,6 +41,7 @@ func (s *Server) add(req proto.Request, pr peer) *pending {
 		warnings: warnings(req.Argv, req.Cwd, pr.Cwd),
 		expires:  time.Now().Add(s.cfg.CodeTTL),
 	}
+	p.ctx, p.stop = context.WithCancel(ctx)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -52,10 +57,19 @@ func (s *Server) add(req proto.Request, pr peer) *pending {
 	return p
 }
 
+// drop removes p from the pending requests. s.mu must be held.
+func (s *Server) drop(p *pending) {
+	delete(s.reqs, p.id)
+	p.timer.Stop()
+	p.stop()
+}
+
 func (s *Server) expire(id string) {
 	s.mu.Lock()
-	_, ok := s.reqs[id]
-	delete(s.reqs, id)
+	p, ok := s.reqs[id]
+	if ok {
+		s.drop(p)
+	}
 	s.mu.Unlock()
 	if ok {
 		s.ui.event(id, "expired")
@@ -68,8 +82,7 @@ func (s *Server) cancel(id string) bool {
 	defer s.mu.Unlock()
 	p, ok := s.reqs[id]
 	if ok {
-		delete(s.reqs, id)
-		p.timer.Stop()
+		s.drop(p)
 	}
 	return ok
 }
@@ -91,8 +104,7 @@ func (s *Server) redeem(id, code string) (*pending, error) {
 	}
 
 	if subtle.ConstantTimeCompare([]byte(code), []byte(p.code)) == 1 {
-		delete(s.reqs, id)
-		p.timer.Stop()
+		s.drop(p)
 		return p, nil
 	}
 
@@ -100,8 +112,7 @@ func (s *Server) redeem(id, code string) (*pending, error) {
 	s.failures++
 	msg := fmt.Sprintf("wrong code (attempt %d of %d)", p.attempts, s.cfg.MaxAttempts)
 	if p.attempts >= s.cfg.MaxAttempts {
-		delete(s.reqs, id)
-		p.timer.Stop()
+		s.drop(p)
 		msg += ", request revoked"
 	}
 	s.ui.event(id, "%s", msg)

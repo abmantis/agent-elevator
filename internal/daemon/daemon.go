@@ -32,6 +32,8 @@ type Config struct {
 	// NotifyCode includes the code in the notification.
 	NotifyCode     bool
 	NotifySendPath string
+	// WlCopyPath is the wl-copy run by the notification's copy button.
+	WlCopyPath string
 	// Out is the user-facing terminal.
 	Out io.Writer
 }
@@ -44,6 +46,7 @@ func DefaultConfig() Config {
 		MaxFailures:    5,
 		Notify:         true,
 		NotifySendPath: "notify-send",
+		WlCopyPath:     "wl-copy",
 		Out:            os.Stdout,
 	}
 }
@@ -171,7 +174,7 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 
 	switch req.Op {
 	case proto.OpRequest:
-		s.handleRequest(conn, req, pr)
+		s.handleRequest(ctx, conn, req, pr)
 	case proto.OpExec:
 		s.handleExec(ctx, conn, req)
 	case proto.OpCancel:
@@ -186,7 +189,7 @@ func replyError(conn net.Conn, msg string) {
 	json.NewEncoder(conn).Encode(map[string]any{"ok": false, "t": proto.FrameError, "error": msg})
 }
 
-func (s *Server) handleRequest(conn net.Conn, req proto.Request, pr peer) {
+func (s *Server) handleRequest(ctx context.Context, conn net.Conn, req proto.Request, pr peer) {
 	if len(req.Argv) == 0 || req.Argv[0] == "" {
 		replyError(conn, "empty command")
 		return
@@ -200,10 +203,10 @@ func (s *Server) handleRequest(conn net.Conn, req proto.Request, pr peer) {
 		return
 	}
 
-	p := s.add(req, pr)
+	p := s.add(ctx, req, pr)
 	s.ui.request(p)
 	if s.cfg.Notify {
-		go s.notify(p)
+		s.wg.Go(func() { s.notify(p) })
 	}
 	json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id})
 }

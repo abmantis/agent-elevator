@@ -43,6 +43,7 @@ Requests:
 - Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Text: "Only share this code if you want to run this command."
 - All agent-controlled text (argv, cwd, reason, process names, errors) is escaped before display: control chars, bidi/format chars, invalid UTF-8.
 - Notification via `notify-send`: title is the reason; body is the command, then the request id. No code unless `--notify-code`.
+- Notification has a `Copy code` action (`Copy 1234` with `--notify-code`) that runs `wl-copy --sensitive` with the code on stdin. notify-send waits for the click; once the request is no longer pending (run, cancelled, expired, revoked) or the daemon stops, it gets SIGINT, which closes the notification. A late click copies nothing.
 - Never write codes to logs/files.
 
 ## Execution
@@ -80,7 +81,7 @@ Example snippet: `examples/agent-elevator.inc`.
 
 ## Nix
 
-- `flake.nix`: `packages.default` via `buildGoModule` (`vendorHash = null`, `CGO_ENABLED=0`); `notify-send` path baked in via `-ldflags -X` (no wrapper script, so the client stays a standalone static binary); `devShells.default` with `go`, `gopls`, `libnotify`.
+- `flake.nix`: `packages.default` via `buildGoModule` (`vendorHash = null`, `CGO_ENABLED=0`); `notify-send` and `wl-copy` paths baked in via `-ldflags -X` (no wrapper script, so the client stays a standalone static binary); `devShells.default` with `go`, `gopls`, `libnotify`, `wl-clipboard`.
 
 ## Out of scope (v1)
 

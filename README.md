@@ -29,6 +29,8 @@ elevator daemon [--timeout 15m] [--no-notify] [--notify-code]
 
 The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVATOR_SOCKET`, on both sides).
 
+Each request also sends a desktop notification with a **Copy code** button that puts the code on the Wayland clipboard, ready to paste into the agent's chat.
+
 ## Sandbox setup (firejail)
 
 Include [examples/agent-elevator.inc](examples/agent-elevator.inc) in the agent's firejail profile. It exposes the socket directory read-only and closes the ways the agent could read the code: the display (screenshots), the session bus (notification history), and tmux/screen sockets.
@@ -51,6 +53,7 @@ The command runs without a shell; wrap it in `sh -c '...'` only if you need shel
 - Commands run without a shell, with the daemon's environment (nothing from the agent), stdin from `/dev/null`, in their own process group. The group is killed on timeout or if the client disconnects.
 - Only connections from your own uid are accepted. The socket is `0600` in a `0700` directory.
 - Everything the agent controls is escaped before it reaches your terminal, so it can't hide text with terminal escapes or bidi characters.
+- Notifications show the reason, command and request id, but not the code: anything with session bus access can read them. `--notify-code` adds the code to the body and the button label (`Copy 1234`). The **Copy code** button copies the code with `wl-copy --sensitive` (on stdin, not argv), which asks clipboard managers to keep it out of their history; clicking it counts as approving, since anything that can read your clipboard can use the code. The notification is closed, and a late click copies nothing, once the request is run, cancelled, expired or revoked.
 - Warnings flag inline scripts, obfuscation, and files the agent might change between approval and execution (scripts, Makefiles, `package.json`, ...). They're hints: read the command.
 
 Exit codes of `elevator exec`: the command's own, `124` on timeout, `125` for elevator errors.

@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -93,25 +95,78 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// notify shows a notification with a button that copies the code. The code is
+// only in the notification (body and button label) with NotifyCode.
 func (s *Server) notify(p *pending) {
 	summary := "Agent Elevator request"
 	if p.reason != "" {
 		summary = truncate(sanitize(p.reason), maxNotifySummary)
 	}
 	body := truncate(quoteArgv(p.argv), maxNotifyCommand)
+	label := "Copy code"
 	if s.cfg.NotifyCode {
 		body += "\ncode: " + p.code
+		label = "Copy " + p.code
 	}
 	body += "\nrequest " + p.id
 
+	// With an action, notify-send waits for a click or dismissal and prints the
+	// chosen action. SIGINT makes it close the notification, so once the request
+	// is no longer pending the button goes away.
+	cmd := exec.CommandContext(p.ctx, s.cfg.NotifySendPath,
+		"--app-name=Agent Elevator", "--action=copy="+label, "--", summary, markup.Replace(body))
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 5 * time.Second
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err == nil {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			if sc.Text() == "copy" {
+				s.copyCode(p)
+			}
+		}
+		err = cmd.Wait()
+	}
+	if err != nil && p.ctx.Err() == nil {
+		s.ui.event(p.id, "notify-send failed: %v %s", err, strings.TrimSpace(stderr.String()))
+	}
+}
+
+// copyCode puts the code on the clipboard, if the request is still pending.
+func (s *Server) copyCode(p *pending) {
+	if p.ctx.Err() != nil {
+		s.ui.event(p.id, "copy ignored: request no longer pending")
+		return
+	}
+
+	// wl-copy forks a child that serves the clipboard and keeps stderr open
+	// until the clipboard changes, so a pipe would block Wait until then.
+	errFile, err := os.CreateTemp("", "elevator-wl-copy-")
+	if err != nil {
+		s.ui.event(p.id, "wl-copy failed: %v", err)
+		return
+	}
+	os.Remove(errFile.Name())
+	defer errFile.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, s.cfg.NotifySendPath,
-		"--app-name=Agent Elevator", "--", summary, markup.Replace(body),
-	).CombinedOutput()
-	if err != nil {
-		s.ui.event(p.id, "notify-send failed: %v %s", err, strings.TrimSpace(string(out)))
+	// The code goes on stdin, not argv. --sensitive asks clipboard managers to
+	// keep it out of their history; --type skips wl-copy's MIME sniffing.
+	cmd := exec.CommandContext(ctx, s.cfg.WlCopyPath, "--sensitive", "--type", "text/plain")
+	cmd.Stdin = strings.NewReader(p.code)
+	cmd.Stderr = errFile
+	if err := cmd.Run(); err != nil {
+		msg, _ := io.ReadAll(io.NewSectionReader(errFile, 0, 1024))
+		s.ui.event(p.id, "wl-copy failed: %v %s", err, strings.TrimSpace(string(msg)))
+		return
 	}
+	s.ui.event(p.id, "code copied to clipboard")
 }
 
 // escape replaces invalid UTF-8 and non-printable runes (control, format,

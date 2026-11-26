@@ -15,8 +15,12 @@ import (
 	"github.com/abmantis/agent-elevator/internal/proto"
 )
 
-// notifySendPath is set at build time via -ldflags; falls back to PATH lookup.
-var notifySendPath = "notify-send"
+// notifySendPath and wlCopyPath are set at build time via -ldflags; they fall
+// back to PATH lookup.
+var (
+	notifySendPath = "notify-send"
+	wlCopyPath     = "wl-copy"
+)
 
 const usage = `Agent Elevator: run commands outside the sandbox, approved by the user with a one-time code.
 
@@ -81,6 +85,7 @@ func runDaemon(args []string) error {
 	}
 	cfg.Notify = !*noNotify
 	cfg.NotifySendPath = notifySendPath
+	cfg.WlCopyPath = wlCopyPath
 	cfg.SocketPath = proto.SocketPath()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
