@@ -11,6 +11,7 @@ import (
 const (
 	OpRequest = "request"
 	OpExec    = "exec"
+	OpCancel  = "cancel"
 
 	FrameStdout = "out"
 	FrameStderr = "err"
@@ -31,7 +32,7 @@ type Request struct {
 	Code   string   `json:"code,omitempty"`
 }
 
-// RequestResponse answers an OpRequest.
+// RequestResponse answers an OpRequest or OpCancel.
 type RequestResponse struct {
 	OK    bool   `json:"ok"`
 	ID    string `json:"id,omitempty"`

@@ -174,6 +174,8 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 		s.handleRequest(conn, req, pr)
 	case proto.OpExec:
 		s.handleExec(ctx, conn, req)
+	case proto.OpCancel:
+		s.handleCancel(conn, req, pr)
 	default:
 		replyError(conn, fmt.Sprintf("unknown op %q", req.Op))
 	}
@@ -204,4 +206,14 @@ func (s *Server) handleRequest(conn net.Conn, req proto.Request, pr peer) {
 		go s.notify(p)
 	}
 	json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id})
+}
+
+func (s *Server) handleCancel(conn net.Conn, req proto.Request, pr peer) {
+	if !s.cancel(req.ID) {
+		s.ui.event(req.ID, "cancel refused: unknown or expired request")
+		replyError(conn, "unknown or expired request")
+		return
+	}
+	s.ui.event(req.ID, "cancelled by pid %d", pr.PID)
+	json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: req.ID})
 }

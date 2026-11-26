@@ -153,6 +153,35 @@ func TestRequestAndExec(t *testing.T) {
 	}
 }
 
+func TestCancel(t *testing.T) {
+	s, out := startServer(t, func(c *Config) { c.MaxFailures = 1 })
+	id, err := client.Request([]string{"true"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := s.codeFor(t, id)
+
+	if err := client.Cancel(id); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, out, id+": cancelled by pid")
+	if _, err := client.Exec(id, code, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+		t.Errorf("exec after cancel: got %v, want unknown or expired", err)
+	}
+	if err := client.Cancel(id); err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+		t.Errorf("second cancel: got %v, want unknown or expired", err)
+	}
+
+	// Cancelling doesn't use up the wrong-code budget (MaxFailures is 1).
+	id, err = client.Request([]string{"true"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Exec(id, s.codeFor(t, id), &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Errorf("exec after cancels: %v", err)
+	}
+}
+
 func TestRequestValidation(t *testing.T) {
 	startServer(t, nil)
 	if _, err := client.Request([]string{"true"}, "/nonexistent-dir", ""); err == nil {

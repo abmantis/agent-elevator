@@ -29,6 +29,9 @@ usage:
       Run an approved command, streaming its output. Exits with the command's
       exit code (124: timed out, 125: elevator error).
 
+  elevator cancel ID
+      Cancel a pending request you no longer need.
+
   elevator daemon [--timeout DURATION] [--no-notify] [--notify-code]
       Run the approval daemon, outside the sandbox, in a terminal agents can't see.
 
@@ -49,6 +52,8 @@ func main() {
 		exitOnError(runRequest(os.Args[2:]))
 	case "exec":
 		runExec(os.Args[2:])
+	case "cancel":
+		exitOnError(runCancel(os.Args[2:]))
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -110,7 +115,19 @@ func runRequest(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Request %s submitted.\nAsk the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
+	fmt.Printf("Request %s submitted.\nAsk the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\nIf you no longer need it, run:\n  elevator cancel %s\n", id, id, id)
+	return nil
+}
+
+func runCancel(args []string) error {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: elevator cancel ID")
+		os.Exit(2)
+	}
+	if err := client.Cancel(args[0]); err != nil {
+		return err
+	}
+	fmt.Printf("Request %s cancelled.\n", args[0])
 	return nil
 }
 

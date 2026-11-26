@@ -24,22 +24,33 @@ func dial(req proto.Request) (net.Conn, error) {
 	return conn, nil
 }
 
-// Request submits argv for approval and returns the request id.
-func Request(argv []string, cwd, reason string) (string, error) {
-	conn, err := dial(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason})
+func roundTrip(req proto.Request) (proto.RequestResponse, error) {
+	conn, err := dial(req)
 	if err != nil {
-		return "", err
+		return proto.RequestResponse{}, err
 	}
 	defer conn.Close()
 
 	var resp proto.RequestResponse
 	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		return "", fmt.Errorf("reading response: %w", err)
+		return resp, fmt.Errorf("reading response: %w", err)
 	}
 	if !resp.OK {
-		return "", errors.New(resp.Error)
+		return resp, errors.New(resp.Error)
 	}
-	return resp.ID, nil
+	return resp, nil
+}
+
+// Request submits argv for approval and returns the request id.
+func Request(argv []string, cwd, reason string) (string, error) {
+	resp, err := roundTrip(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason})
+	return resp.ID, err
+}
+
+// Cancel drops a pending request.
+func Cancel(id string) error {
+	_, err := roundTrip(proto.Request{Op: proto.OpCancel, ID: id})
+	return err
 }
 
 // Exec redeems an approved request, streams the command's output to stdout and

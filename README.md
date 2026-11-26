@@ -40,6 +40,7 @@ Add something like this to the agent's instructions:
 ```markdown
 To run a command outside the sandbox, use `elevator request --reason "<why>" -- <command> [args...]`.
 Then ask the user for the 4-digit code and run `elevator exec <id> <code>`.
+If you no longer need a pending request, run `elevator cancel <id>`.
 The command runs without a shell; wrap it in `sh -c '...'` only if you need shell features.
 ```
 

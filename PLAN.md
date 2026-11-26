@@ -9,12 +9,14 @@ Lets sandboxed agents (firejail) run commands outside their sandbox, as the same
 3. User gives the code to the agent via chat.
 4. Agent: `elevator exec <id> <code>` → daemon runs the stored command, streams stdout/stderr live, client exits with the command's exit code.
 
+The agent can drop a pending request with `elevator cancel <id>`. No code needed: cancelling only reduces what runs, and doesn't count as a wrong code.
+
 ## Components
 
 Single static Go binary (`CGO_ENABLED=0`, stdlib only), subcommands:
 
 - `elevator daemon` – foreground, runs in a user terminal outside the sandbox.
-- `elevator request` / `elevator exec` – client, runs inside the sandbox.
+- `elevator request` / `elevator exec` / `elevator cancel` – client, runs inside the sandbox.
 
 Socket: `$XDG_RUNTIME_DIR/agent-elevator/sock` (pathname socket, dir `0700`, socket `0600`). Override with `AGENT_ELEVATOR_SOCKET`.
 
@@ -24,6 +26,7 @@ Newline-delimited JSON over `SOCK_STREAM`, one connection per command.
 
 Requests:
 - `{"op":"request","argv":[...],"cwd":"...","reason":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
+- `{"op":"cancel","id":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
 - `{"op":"exec","id":"...","code":"1234"}` → stream of:
   - `{"t":"out","d":"<base64>"}`
   - `{"t":"err","d":"<base64>"}`

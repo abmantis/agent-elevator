@@ -62,6 +62,18 @@ func (s *Server) expire(id string) {
 	}
 }
 
+// cancel drops a pending request. It needs no code: it can only reduce what runs.
+func (s *Server) cancel(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.reqs[id]
+	if ok {
+		delete(s.reqs, id)
+		p.timer.Stop()
+	}
+	return ok
+}
+
 // redeem removes and returns the request if code matches. Wrong codes count
 // against the request and against the daemon-wide failure budget.
 func (s *Server) redeem(id, code string) (*pending, error) {
