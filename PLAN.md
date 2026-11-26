@@ -39,7 +39,7 @@ Requests:
 - Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each.
 - Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Text: "Only share this code if you want to run this command."
 - All agent-controlled text (argv, cwd, reason, process names, errors) is escaped before display: control chars, bidi/format chars, invalid UTF-8.
-- Notification via `notify-send`: alert only (id, argv), no code. `--notify-code` to include it.
+- Notification via `notify-send`: title is the reason; body is the command, then the request id. No code unless `--notify-code`.
 - Never write codes to logs/files.
 
 ## Execution

@@ -79,23 +79,35 @@ func (u *ui) request(p *pending) {
 	u.write(b.String())
 }
 
-const maxNotifyCommand = 200
+const (
+	maxNotifySummary = 100
+	maxNotifyCommand = 200
+)
 
 var markup = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
-func (s *Server) notify(p *pending) {
-	body := quoteArgv(p.argv)
-	if r := []rune(body); len(r) > maxNotifyCommand {
-		body = string(r[:maxNotifyCommand]) + "…"
+func truncate(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
 	}
+	return s
+}
+
+func (s *Server) notify(p *pending) {
+	summary := "Agent Elevator request"
+	if p.reason != "" {
+		summary = truncate(sanitize(p.reason), maxNotifySummary)
+	}
+	body := truncate(quoteArgv(p.argv), maxNotifyCommand)
 	if s.cfg.NotifyCode {
 		body += "\ncode: " + p.code
 	}
+	body += "\nrequest " + p.id
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, s.cfg.NotifySendPath,
-		"--app-name=Agent Elevator", "--", "Agent Elevator: request "+p.id, markup.Replace(body),
+		"--app-name=Agent Elevator", "--", summary, markup.Replace(body),
 	).CombinedOutput()
 	if err != nil {
 		s.ui.event(p.id, "notify-send failed: %v %s", err, strings.TrimSpace(string(out)))
