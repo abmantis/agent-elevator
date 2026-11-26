@@ -62,18 +62,20 @@ func (u *ui) alert(format string, args ...any) {
 
 func (u *ui) request(p *pending) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n%s\n", u.style("1", fmt.Sprintf("━━━ request %s  %s ━━━", p.id, time.Now().Format("15:04:05"))))
-	fmt.Fprintf(&b, "  from:    %s\n", sanitize(p.peer.String()))
-	fmt.Fprintf(&b, "  cwd:     %s\n", quoteArg(p.cwd))
+	header := fmt.Sprintf("━━━ request %s  %s ━━━", p.id, time.Now().Format("15:04:05"))
+	fmt.Fprintf(&b, "\n%s\n", u.style("1", header))
 	if p.reason != "" {
 		fmt.Fprintf(&b, "  reason:  %s\n", sanitize(p.reason))
 	}
 	fmt.Fprintf(&b, "  command: %s\n", u.style("1", quoteArgv(p.argv)))
+	fmt.Fprintf(&b, "  cwd:     %s\n", quoteArg(p.cwd))
+	fmt.Fprintf(&b, "  from:    %s\n", sanitize(p.peer.String()))
 	for _, w := range p.warnings {
 		fmt.Fprintf(&b, "  %s %s\n", u.style("1;33", "warning:"), sanitize(w))
 	}
+	b.WriteString("\n  Only share this code if you want to run this command.\n")
 	fmt.Fprintf(&b, "  code:    %s  (expires %s)\n", u.style("1;32", p.code), p.expires.Format("15:04:05"))
-	b.WriteString("  Only share this code if you want to run this command.\n")
+	fmt.Fprintf(&b, "%s\n\n", u.style("1", strings.Repeat("━", utf8.RuneCountInString(header))))
 	u.write(b.String())
 }
 
