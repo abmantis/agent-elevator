@@ -50,7 +50,7 @@ The command runs without a shell; wrap it in `sh -c '...'` only if you need shel
 
 - The code is the approval. It's bound to one request, single use, expires after 5 minutes, and the request is revoked after 3 wrong codes. After 5 wrong codes in total, exec is disabled until the daemon restarts.
 - The command that runs is the one stored at request time; exec only sends the id and code.
-- Commands run without a shell, with the daemon's environment (nothing from the agent), stdin from `/dev/null`, in their own process group. The group is killed on timeout or if the client disconnects.
+- Commands run without a shell, with the daemon's environment (nothing from the agent), stdin from `/dev/null`, in their own session and process group, without a controlling terminal (so prompts that open `/dev/tty` fail instead of reaching the daemon's terminal). The group is killed on timeout or if the client disconnects.
 - Only connections from your own uid are accepted. The socket is `0600` in a `0700` directory.
 - Everything the agent controls is escaped before it reaches your terminal, so it can't hide text with terminal escapes or bidi characters.
 - Notifications show the reason, command and request id, but not the code: anything with session bus access can read them. `--notify-code` adds the code to the body and the button label (`Copy 1234`). The **Copy code** button copies the code with `wl-copy --sensitive` (on stdin, not argv), which asks clipboard managers to keep it out of their history; clicking it counts as approving, since anything that can read your clipboard can use the code. The notification is closed, and a late click copies nothing, once the request is run, cancelled, expired or revoked.

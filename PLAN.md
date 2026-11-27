@@ -51,7 +51,7 @@ Requests:
 - Runs the argv stored at request time; exec only sends id + code.
 - No shell; argv exec'd directly.
 - Env: daemon's own environment, nothing from the agent.
-- stdin = `/dev/null`; own process group.
+- stdin = `/dev/null`; own session (no controlling terminal) and process group.
 - Timeout (default 15 min, `--timeout`); on timeout kill process group.
 - Client disconnect (agent tool timeout / Ctrl-C) → kill process group.
 - Daemon shutdown (SIGINT/SIGTERM) → kill running process groups.

@@ -44,7 +44,9 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 
 	cmd := exec.CommandContext(ctx, p.argv[0], p.argv[1:]...)
 	cmd.Dir = p.cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// New session: own process group and no controlling terminal, so prompts
+	// that open /dev/tty (git, ssh, sudo) fail instead of reaching the daemon.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdout = frameWriter{enc, proto.FrameStdout, cancel}
