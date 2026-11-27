@@ -38,7 +38,7 @@ Requests:
 - Peer info via `SO_PEERCRED` (host pid even across firejail pid ns): uid, pid, `/proc/<pid>/cmdline`, `/proc/<pid>/cwd`, firejail sandbox name if detectable.
 - Only peers with the daemon's uid are accepted.
 - Request validation: non-empty argv; cwd must be absolute and an existing directory on the host.
-- Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 5 min, max 3 wrong attempts → request deleted.
+- Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 15 min, max 3 wrong attempts → request deleted.
 - Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each.
 - Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Text: "Only share this code if you want to run this command."
 - All agent-controlled text (argv, cwd, reason, process names, errors) is escaped before display: control chars, bidi/format chars, invalid UTF-8.
