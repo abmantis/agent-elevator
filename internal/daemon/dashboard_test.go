@@ -27,6 +27,7 @@ func testPending(id string, argv ...string) *pending {
 		cwd:     "/home/u/proj",
 		reason:  "build it",
 		peer:    peer{PID: 42, Chain: []string{"claude"}},
+		created: time.Date(2026, 1, 2, 15, 4, 5, 0, time.Local),
 		expires: time.Now().Add(15 * time.Minute),
 	}
 }
@@ -87,7 +88,7 @@ func TestDashboardLifecycle(t *testing.T) {
 		t.Fatalf("want Active above Past:\n%s", strings.Join(rows, "\n"))
 	}
 	var at []int
-	for _, want := range []string{"PENDING  aaaa1111   expires ", "reason:  build it", "command: make test", "cwd:     /home/u/proj", "from:    pid 42 claude", "code for aaaa1111: 4821"} {
+	for _, want := range []string{"15:04:05  PENDING  aaaa1111   expires ", "reason:  build it", "command: make test", "cwd:     /home/u/proj", "from:    pid 42 claude", "code for aaaa1111: 4821"} {
 		i := rowOf(rows, want)
 		if i < active || i > past {
 			t.Errorf("Active section missing %q:\n%s", want, strings.Join(rows, "\n"))
@@ -103,8 +104,11 @@ func TestDashboardLifecycle(t *testing.T) {
 
 	d.running("aaaa1111")
 	rows = d.screen()
-	if rowOf(rows, "RUNNING  aaaa1111") < 0 || rowOf(rows, "4821") >= 0 {
+	if rowOf(rows, "15:04:05  RUNNING  aaaa1111") < 0 || rowOf(rows, "4821") >= 0 {
 		t.Errorf("want running without code:\n%s", strings.Join(rows, "\n"))
+	}
+	if rowOf(rows, "from:    pid 42 claude") < 0 || rowOf(rows, "started: ") < 0 {
+		t.Errorf("want from and start time while running:\n%s", strings.Join(rows, "\n"))
 	}
 
 	d.finished("aaaa1111", outcomeOK, "exited with %d after %s", 0, "1s")
@@ -113,8 +117,35 @@ func TestDashboardLifecycle(t *testing.T) {
 	if rowOf(rows, "No pending or running requests.") < 0 {
 		t.Errorf("Active not empty:\n%s", strings.Join(rows, "\n"))
 	}
-	if i := rowOf(rows, "aaaa1111  ✔ exited with 0 after 1s"); i < past || !strings.HasPrefix(rows[i+1], "│           make test ") {
-		t.Errorf("Past missing result and command:\n%s", strings.Join(rows, "\n"))
+	head := rowOf(rows, "15:04:05  aaaa1111  ✔ exited with 0 after 1s")
+	if head < past {
+		t.Fatalf("Past missing result:\n%s", strings.Join(rows, "\n"))
+	}
+	for i, want := range []string{"reason:  build it", "command: make test", "cwd:     /home/u/proj", "from:    pid 42 claude"} {
+		if !strings.HasPrefix(rows[head+1+i], "│ "+want+" ") {
+			t.Errorf("Past missing %q:\n%s", want, strings.Join(rows, "\n"))
+		}
+	}
+	if rowOf(rows, "code for") >= 0 || rowOf(rows, "started:") >= 0 {
+		t.Errorf("Past shows code or start time:\n%s", strings.Join(rows, "\n"))
+	}
+}
+
+func TestDashboardEntriesKeepPosition(t *testing.T) {
+	d := testDashboard(100, 40)
+	for _, id := range []string{"aaaa1111", "bbbb2222", "cccc3333"} {
+		p := testPending(id, "ls")
+		p.warnings = []string{"runs an inline shell script: read it carefully"}
+		d.request(p)
+	}
+	rows := d.screen()
+	b, c := rowOf(rows, "bbbb2222"), rowOf(rows, "cccc3333")
+	for _, id := range []string{"bbbb2222", "aaaa1111"} {
+		d.running(id)
+		rows = d.screen()
+		if rowOf(rows, "bbbb2222") != b || rowOf(rows, "cccc3333") != c {
+			t.Errorf("entries moved when %s started running:\n%s", id, strings.Join(rows, "\n"))
+		}
 	}
 }
 
@@ -246,7 +277,7 @@ func TestDashboardWrapsLongCommand(t *testing.T) {
 	e := &entry{id: "aaaa1111", command: quoteArgv(argv), code: "4821", reason: strings.Repeat("why ", 30)}
 	var got strings.Builder
 	in := false
-	for _, l := range e.activeBody(width) {
+	for _, l := range e.body(width, false, false) {
 		n := 0
 		for _, s := range l {
 			n += cells(s.text)
@@ -275,13 +306,19 @@ func TestDashboardWrapsLongCommand(t *testing.T) {
 func TestDashboardPastKeepsBoundedCommand(t *testing.T) {
 	d := testDashboard(80, 24)
 	long := strings.Repeat("x", 2*maxPastCommand)
-	d.request(testPending("aaaa1111", "echo", long))
+	p := testPending("aaaa1111", "echo", long)
+	p.peer.Sandbox = long
+	p.warnings = []string{long, "short"}
+	d.request(p)
 	d.finished("aaaa1111", outcomeOK, "exited with 0")
 	e := d.find("aaaa1111")
 	if len(e.command) != maxPastCommand || e.commandCut != len("echo ")+len(long)-maxPastCommand {
 		t.Errorf("kept %d bytes, cut %d", len(e.command), e.commandCut)
 	}
-	if h := d.history(); !strings.Contains(h, "aaaa1111: exited with 0: echo xxx") {
+	if len(e.from) != maxPastText+len("…") || len(e.warnings[0]) != maxPastText+len("…") || e.warnings[1] != "short" {
+		t.Errorf("kept %d bytes of from, warnings %d and %q", len(e.from), len(e.warnings[0]), e.warnings[1])
+	}
+	if h := d.history(); !strings.Contains(h, "[15:04:05] aaaa1111: exited with 0: echo xxx") {
 		t.Errorf("history: %q", h[:100])
 	}
 }
@@ -353,20 +390,29 @@ func TestDashboardScroll(t *testing.T) {
 		d.finished(fmt.Sprintf("%08x", i), outcomeFailed, "exited with 1 after 1s")
 	}
 	d.keys("p")
-	if rows := d.screen(); rowOf(rows, "0000001d") < 0 || rowOf(rows, "lines 1-") < 0 {
-		t.Fatalf("want newest first with scroll info:\n%s", strings.Join(d.screen(), "\n"))
+	if rows := d.screen(); rowOf(rows, "0000001d") < 0 || rowOf(rows, "00000000") >= 0 || rowOf(rows, "lines ") < 0 || rowOf(rows, "more below") >= 0 {
+		t.Fatalf("want the newest at the end, in view:\n%s", strings.Join(d.screen(), "\n"))
 	}
-	d.keys("\x1b[6~")
-	if rows := d.screen(); rowOf(rows, "0000001d") >= 0 {
-		t.Errorf("page down didn't scroll:\n%s", strings.Join(rows, "\n"))
+	d.keys("\x1b[5~")
+	rows := d.screen()
+	if rowOf(rows, "0000001d") >= 0 || rowOf(rows, "more below") < 0 {
+		t.Errorf("page up didn't scroll:\n%s", strings.Join(rows, "\n"))
 	}
-	d.keys("G")
+	d.finished("0000001e", outcomeOK, "exited with 0 after 1s")
+	if after := d.screen(); !slices.Equal(after[2:len(after)-2], rows[2:len(rows)-2]) {
+		t.Errorf("view moved while scrolled up:\n%s", strings.Join(after, "\n"))
+	}
+	d.keys("g")
 	if rows := d.screen(); rowOf(rows, "00000000") < 0 {
-		t.Errorf("end didn't reach the oldest:\n%s", strings.Join(rows, "\n"))
+		t.Errorf("top didn't reach the oldest:\n%s", strings.Join(rows, "\n"))
 	}
-	d.keys(strings.Repeat("\x1b[<64;5;5M", 30))
-	if rows := d.screen(); rowOf(rows, "0000001d") < 0 {
-		t.Errorf("wheel up didn't scroll back to the top:\n%s", strings.Join(rows, "\n"))
+	d.keys(strings.Repeat("\x1b[<65;5;5M", 40))
+	if rows := d.screen(); rowOf(rows, "0000001e") < 0 {
+		t.Errorf("wheel down didn't scroll to the end:\n%s", strings.Join(rows, "\n"))
+	}
+	d.finished("0000001f", outcomeOK, "exited with 0 after 1s")
+	if rows := d.screen(); rowOf(rows, "0000001f") < 0 || rowOf(rows, "more below") >= 0 {
+		t.Errorf("Past didn't follow the newest:\n%s", strings.Join(rows, "\n"))
 	}
 }
 
@@ -432,11 +478,11 @@ func TestDashboardPastClipsUntilExpanded(t *testing.T) {
 	d.request(testPending("aaaa1111", "echo", strings.Repeat("x", 1000)))
 	d.finished("aaaa1111", outcomeOK, "exited with 0")
 	rows := d.screen()
-	if rowOf(rows, "more lines, expand Past") < 0 || rowOf(rows, "in /home/u/proj") < 0 {
+	if rowOf(rows, "more lines, expand Past") < 0 || rowOf(rows, "cwd:     /home/u/proj") < 0 {
 		t.Errorf("want a clipped command and the cwd:\n%s", strings.Join(rows, "\n"))
 	}
 	d.keys("p")
-	if rows := d.screen(); rowOf(rows, "more lines") >= 0 || rowOf(rows, "in /home/u/proj") != 19 { // header, border, result, 16 command lines
+	if rows := d.screen(); rowOf(rows, "more lines") >= 0 || rowOf(rows, "cwd:     /home/u/proj") != 19 { // header, border, result, reason, 15 command lines
 		t.Errorf("want the whole command:\n%s", strings.Join(rows, "\n"))
 	}
 }

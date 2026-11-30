@@ -23,6 +23,7 @@ type pending struct {
 	reason   string
 	peer     peer
 	warnings []string
+	created  time.Time
 	expires  time.Time
 	attempts int
 	timer    *time.Timer
@@ -32,6 +33,7 @@ type pending struct {
 }
 
 func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
+	now := time.Now()
 	p := &pending{
 		code:     randomCode(),
 		argv:     req.Argv,
@@ -39,7 +41,8 @@ func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
 		reason:   req.Reason,
 		peer:     pr,
 		warnings: warnings(req.Argv, req.Cwd, pr.Cwd),
-		expires:  time.Now().Add(s.cfg.CodeTTL),
+		created:  now,
+		expires:  now.Add(s.cfg.CodeTTL),
 	}
 	p.ctx, p.stop = context.WithCancel(ctx)
 

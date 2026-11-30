@@ -34,6 +34,9 @@ const (
 	maxHistoryText = 500
 	// maxPastCommand bounds the bytes of command kept once a request is past.
 	maxPastCommand = 16 << 10
+	// maxPastText bounds the bytes of from and of each warning kept once a
+	// request is past. Both are short, except from a requester that fakes them.
+	maxPastText = 1 << 10
 	// maxReason bounds the cells of reason kept; reasonLines the lines shown.
 	maxReason   = 2000
 	reasonLines = 3
@@ -73,6 +76,7 @@ type entry struct {
 	warnings []string
 	// code is only kept while the request is pending.
 	code    string
+	created time.Time
 	expires time.Time
 	started time.Time // zero while pending
 	ended   time.Time
@@ -114,17 +118,21 @@ type dashboard struct {
 	mu       sync.Mutex
 	socket   string
 	active   []*entry // oldest first, so entries don't move under the reader
-	past     []*entry // newest first
+	past     []*entry // oldest first, like active
 	alertMsg string
 	expanded section
 	focus    section
 	scroll   [2]int
-	width    int
-	height   int
+	// pastAtEnd keeps Past scrolled to its end, showing the latest entry,
+	// until the user scrolls away from it.
+	pastAtEnd bool
+	width     int
+	height    int
 	// From the last frame, for mouse input.
-	buttons []button
-	areas   [2][2]int // 1-based first and last row of each section, zero if hidden
-	heads   [2][]int  // line of each entry's first line, per section
+	buttons   []button
+	areas     [2][2]int // 1-based first and last row of each section, zero if hidden
+	heads     [2][]int  // line of each entry's first line, per section
+	maxScroll [2]int
 	// prev holds the rows last written, so unchanged rows aren't rewritten
 	// (which would clear a text selection in them).
 	prev  []string
@@ -151,13 +159,14 @@ func newDashboard(w io.Writer) *dashboard {
 
 func newDashboardState() *dashboard {
 	return &dashboard{
-		expanded: secNone,
-		focus:    secActive,
-		width:    80,
-		height:   24,
-		redraw:   make(chan struct{}, 1),
-		quit:     make(chan struct{}),
-		done:     make(chan struct{}),
+		expanded:  secNone,
+		focus:     secActive,
+		pastAtEnd: true,
+		width:     80,
+		height:    24,
+		redraw:    make(chan struct{}, 1),
+		quit:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -225,17 +234,16 @@ func (d *dashboard) stop() {
 func (d *dashboard) history() string {
 	var b strings.Builder
 	b.WriteString("Agent Elevator stopped.\n")
-	n := min(len(d.past), maxHistory)
-	if len(d.past) > n {
-		fmt.Fprintf(&b, "(%d older entries not shown)\n", len(d.past)-n)
+	start := max(len(d.past)-maxHistory, 0)
+	if start > 0 {
+		fmt.Fprintf(&b, "(%d older entries not shown)\n", start)
 	}
-	for _, e := range slices.Backward(d.past[:n]) {
-		at := e.ended.Format("15:04:05")
+	for _, e := range d.past[start:] {
 		if e.notice {
-			fmt.Fprintf(&b, "[%s] %s\n", at, e.noticeText())
+			fmt.Fprintf(&b, "[%s] %s\n", e.ended.Format("15:04:05"), e.noticeText())
 			continue
 		}
-		fmt.Fprintf(&b, "[%s] %s: %s: %s", at, e.id, e.result, clipBytes(e.command, maxHistoryText, e.commandCut))
+		fmt.Fprintf(&b, "[%s] %s: %s: %s", e.created.Format("15:04:05"), e.id, e.result, clipBytes(e.command, maxHistoryText, e.commandCut))
 		if e.cwd != "" {
 			fmt.Fprintf(&b, " (in %s)", clipBytes(e.cwd, maxHistoryText, 0))
 		}
@@ -313,6 +321,7 @@ func (d *dashboard) request(p *pending) {
 		cwd:     quoteArg(p.cwd),
 		from:    sanitize(p.peer.String()),
 		code:    p.code,
+		created: p.created,
 		expires: p.expires,
 	}
 	for _, w := range p.warnings {
@@ -357,16 +366,28 @@ func (d *dashboard) finished(id string, o outcome, format string, args ...any) {
 	} else {
 		e = &entry{id: sanitize(id)}
 	}
-	e.code, e.from, e.warnings = "", "", nil
+	e.code = ""
 	if p := runePrefix(e.command, maxPastCommand); len(p) < len(e.command) {
 		e.commandCut = len(e.command) - len(p)
 		e.command = strings.Clone(p)
+	}
+	e.from = pastText(e.from)
+	for i, w := range e.warnings {
+		e.warnings[i] = pastText(w)
 	}
 	e.ended, e.outcome, e.result = time.Now(), o, msg
 	e.linesW = 0
 	d.addPast(e)
 	d.mu.Unlock()
 	d.changed()
+}
+
+// pastText cuts s to maxPastText bytes, ending in "…" if anything was cut.
+func pastText(s string) string {
+	if p := runePrefix(s, maxPastText); len(p) < len(s) {
+		return p + "…"
+	}
+	return s
 }
 
 func (d *dashboard) event(id, format string, args ...any) {
@@ -412,7 +433,7 @@ func (d *dashboard) find(id string) *entry {
 // last one.
 func (d *dashboard) addNotice(msg string, alert bool) {
 	if len(d.past) > 0 {
-		if p := d.past[0]; p.notice && p.alert == alert && p.result == msg {
+		if p := d.past[len(d.past)-1]; p.notice && p.alert == alert && p.result == msg {
 			p.repeat++
 			p.ended = time.Now()
 			p.linesW = 0
@@ -422,16 +443,16 @@ func (d *dashboard) addNotice(msg string, alert bool) {
 	d.addPast(&entry{notice: true, alert: alert, ended: time.Now(), result: msg, repeat: 1})
 }
 
-// addPast puts e on top of Past. Requests and notices have their own limits,
+// addPast puts e at the end of Past. Requests and notices have their own limits,
 // so a flood of notices can't push the requests out.
 func (d *dashboard) addPast(e *entry) {
-	d.past = slices.Insert(d.past, 0, e)
+	d.past = append(d.past, e)
 	limit := maxPast
 	if e.notice {
 		limit = maxNotices
 	}
 	n := 0
-	for i, p := range d.past {
+	for i, p := range slices.Backward(d.past) {
 		if p.notice != e.notice {
 			continue
 		}
@@ -690,7 +711,11 @@ func (d *dashboard) box(sec section, top, h int) []row {
 	}
 	inner := h - 2
 	maxScroll := max(total-inner, 0)
+	if sec == secPast && d.pastAtEnd {
+		d.scroll[sec] = maxScroll
+	}
 	d.scroll[sec] = min(max(d.scroll[sec], 0), maxScroll)
+	d.maxScroll[sec] = maxScroll
 	off := d.scroll[sec]
 	bi, li := 0, off
 	for bi < len(blocks) && li >= blocks[bi].len() {
@@ -728,25 +753,32 @@ func (d *dashboard) activeBlocks(w int) []block {
 	}
 	blocks := make([]block, len(d.active))
 	for i, e := range d.active {
-		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.activeBody(w)}
+		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.body(w, false, false)}
 	}
 	return blocks
 }
 
 func (e *entry) activeHead(w int) []seg {
+	at := seg{e.created.Format("15:04:05") + "  ", sgrDim}
 	if e.started.IsZero() {
-		return clipSegs([]seg{{"PENDING", "1;33"}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}, w)
+		return clipSegs([]seg{at, {"PENDING", "1;33"}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}, w)
 	}
-	return clipSegs([]seg{{"RUNNING", "1;36"}, {"  " + e.id, "1"}, {"   started " + e.started.Format("15:04:05"), sgrDim}}, w)
+	return clipSegs([]seg{at, {"RUNNING", "1;36"}, {"  " + e.id, "1"}}, w)
 }
 
-// activeBody shows every field in full, wrapped: the user approves what they
-// see here. The code comes last, after everything it approves.
-func (e *entry) activeBody(w int) [][]seg {
-	if e.linesW == w {
+// body shows every field in full, wrapped: the user approves what they see
+// in Active. A pending request ends with the code, after everything it
+// approves; a running one has its start time there instead, so entries keep
+// their height and don't move. A past request has neither, and with clip its
+// command is cut to pastLines lines.
+func (e *entry) body(w int, past, clip bool) [][]seg {
+	key := w
+	if past && !clip {
+		key = -w
+	}
+	if e.linesW == key {
 		return e.lines
 	}
-	pending := e.started.IsZero()
 	var lines [][]seg
 	field := func(label, labelSGR string, values []string, sgr string) {
 		for i, v := range values {
@@ -765,102 +797,82 @@ func (e *entry) activeBody(w int) [][]seg {
 		}
 		field("reason:", sgrDim, r, "")
 	}
-	field("command:", sgrDim, wrap(e.command, vw, false), "1")
-	field("cwd:", sgrDim, wrap(e.cwd, vw, false), "")
-	if pending {
-		field("from:", sgrDim, wrap(e.from, vw, false), "")
-		for _, wr := range e.warnings {
-			field("warning:", "1;33", wrap(wr, vw, true), "33")
+	if e.command != "" {
+		cmd := wrap(e.command, vw, false)
+		if past && clip && len(cmd) > pastLines {
+			more := len(cmd) - pastLines
+			cmd = cmd[:pastLines]
+			cmd[pastLines-1] = ellipsize(cmd[pastLines-1], vw)
+			field("command:", sgrDim, cmd, "1")
+			field("", "", []string{fmt.Sprintf("(%d more lines, expand Past to see them)", more)}, sgrDim)
+		} else {
+			field("command:", sgrDim, cmd, "1")
+			if e.commandCut > 0 {
+				field("", "", []string{fmt.Sprintf("(%d more bytes not kept)", e.commandCut)}, sgrDim)
+			}
 		}
+	}
+	if e.cwd != "" {
+		field("cwd:", sgrDim, wrap(e.cwd, vw, false), "")
+	}
+	if e.from != "" {
+		field("from:", sgrDim, wrap(e.from, vw, false), "")
+	}
+	for _, wr := range e.warnings {
+		field("warning:", "1;33", wrap(wr, vw, true), "33")
 	}
 	for _, n := range e.notes {
 		field("note:", sgrDim, wrap(n.at.Format("15:04:05")+" "+n.msg, vw, true), "")
 	}
-	if pending {
+	switch {
+	case past:
+	case e.started.IsZero():
 		lines = append(lines, clipSegs([]seg{
 			{"code for " + e.id + ": ", "1"}, {e.code, "1;32"},
 			{"   only share it if you want to run this command", sgrDim},
 		}, w))
-	}
-	e.lines, e.linesW = lines, w
-	return lines
-}
-
-func (d *dashboard) pastBlocks(w int) []block {
-	if len(d.past) == 0 {
-		return []block{{body: [][]seg{{{"Nothing yet.", sgrDim}}}}}
-	}
-	blocks := make([]block, len(d.past))
-	full := d.expanded == secPast
-	for i, e := range d.past {
-		blocks[i] = block{body: e.pastBody(w, full)}
-	}
-	return blocks
-}
-
-// pastBody shows the result, the command and the rest shortened. With full
-// (Past expanded) the command is whole, or what's kept of it, else at most
-// pastLines lines.
-func (e *entry) pastBody(w int, full bool) [][]seg {
-	key := w
-	if full {
-		key = -w
-	}
-	if e.linesW == key {
-		return e.lines
-	}
-	at := seg{e.ended.Format("15:04:05") + "  ", sgrDim}
-	var lines [][]seg
-	if e.notice {
-		sgr := "33"
-		if e.alert {
-			sgr = "1;31"
-		}
-		lines = [][]seg{clipSegs([]seg{at, {e.noticeText(), sgr}}, w)}
-	} else {
-		mark, sgr := "✘ ", "31"
-		switch e.outcome {
-		case outcomeOK:
-			mark, sgr = "✔ ", "32"
-		case outcomeDropped:
-			mark, sgr = "○ ", sgrDim
-		}
-		lines = append(lines, clipSegs([]seg{at, {e.id + "  ", "1"}, {mark + e.result, sgr}}, w))
-		pad := seg{strings.Repeat(" ", 10), ""}
-		if e.command != "" {
-			cmd := wrap(e.command, w-10, false)
-			if !full && len(cmd) > pastLines {
-				more := len(cmd) - pastLines
-				cmd = cmd[:pastLines]
-				cmd[pastLines-1] = ellipsize(cmd[pastLines-1], w-10)
-				lines = appendLines(lines, pad, cmd, "")
-				lines = append(lines, []seg{pad, {fmt.Sprintf("(%d more lines, expand Past to see them)", more), sgrDim}})
-			} else {
-				lines = appendLines(lines, pad, cmd, "")
-				if e.commandCut > 0 {
-					lines = append(lines, []seg{pad, {fmt.Sprintf("(%d more bytes not kept)", e.commandCut), sgrDim}})
-				}
-			}
-		}
-		if e.cwd != "" {
-			lines = append(lines, clipSegs([]seg{pad, {"in " + e.cwd, sgrDim}}, w))
-		}
-		if e.reason != "" {
-			lines = append(lines, clipSegs([]seg{pad, {e.reason, sgrDim}}, w))
-		}
-		for _, n := range e.notes {
-			lines = append(lines, clipSegs([]seg{pad, {"note: " + n.at.Format("15:04:05") + " " + n.msg, sgrDim}}, w))
-		}
+	default:
+		field("started:", sgrDim, []string{e.started.Format("15:04:05")}, "")
 	}
 	e.lines, e.linesW = lines, key
 	return lines
 }
 
-func appendLines(lines [][]seg, pad seg, texts []string, sgr string) [][]seg {
-	for _, t := range texts {
-		lines = append(lines, []seg{pad, {t, sgr}})
+// pastBlocks shows past requests like Active, with the result in place of
+// the state. Unless Past is expanded, commands are cut to pastLines lines.
+func (d *dashboard) pastBlocks(w int) []block {
+	if len(d.past) == 0 {
+		return []block{{body: [][]seg{{{"Nothing yet.", sgrDim}}}}}
 	}
-	return lines
+	blocks := make([]block, len(d.past))
+	clip := d.expanded != secPast
+	for i, e := range d.past {
+		blocks[i] = block{gap: i > 0, head: e.pastHead(w)}
+		if !e.notice {
+			blocks[i].body = e.body(w, true, clip)
+		}
+	}
+	return blocks
+}
+
+// pastHead shows a request's request time and result, or a notice in one line
+// with its own time.
+func (e *entry) pastHead(w int) []seg {
+	if e.notice {
+		sgr := "33"
+		if e.alert {
+			sgr = "1;31"
+		}
+		return clipSegs([]seg{{e.ended.Format("15:04:05") + "  ", sgrDim}, {e.noticeText(), sgr}}, w)
+	}
+	mark, sgr := "✘ ", "31"
+	switch e.outcome {
+	case outcomeOK:
+		mark, sgr = "✔ ", "32"
+	case outcomeDropped:
+		mark, sgr = "○ ", sgrDim
+	}
+	return clipSegs([]seg{{e.created.Format("15:04:05") + "  ", sgrDim}, {e.id + "  ", "1"}, {mark + e.result, sgr}}, w)
 }
 
 // encode turns rows into terminal output, as one synchronized update of the
@@ -1013,6 +1025,13 @@ func (d *dashboard) key(k string) {
 		d.scroll[d.focus] = math.MaxInt32 // clamped by the next frame
 	}
 	d.scroll[d.focus] = max(d.scroll[d.focus], 0)
+	d.scrolled()
+}
+
+// scrolled keeps Past at its end if the user scrolled to it, and stops if
+// they scrolled away.
+func (d *dashboard) scrolled() {
+	d.pastAtEnd = d.scroll[secPast] >= d.maxScroll[secPast]
 }
 
 // toggle expands sec, or collapses it if it is expanded.
@@ -1057,6 +1076,7 @@ func (d *dashboard) mouse(params string, press bool) {
 	case 64, 65: // wheel up, down
 		if sec != secNone {
 			d.scroll[sec] = max(d.scroll[sec]+(btn&1*2-1)*3, 0)
+			d.scrolled()
 		}
 	}
 }
