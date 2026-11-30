@@ -72,7 +72,7 @@ func (s *Server) expire(id string) {
 	}
 	s.mu.Unlock()
 	if ok {
-		s.ui.event(id, "expired")
+		s.ui.finished(id, outcomeDropped, "expired")
 	}
 }
 
@@ -114,8 +114,10 @@ func (s *Server) redeem(id, code string) (*pending, error) {
 	if p.attempts >= s.cfg.MaxAttempts {
 		s.drop(p)
 		msg += ", request revoked"
+		s.ui.finished(id, outcomeDropped, "%s", msg)
+	} else {
+		s.ui.event(id, "%s", msg)
 	}
-	s.ui.event(id, "%s", msg)
 	if s.failures >= s.cfg.MaxFailures {
 		s.ui.alert("%d wrong codes in total: exec is disabled until the daemon is restarted", s.failures)
 	}
@@ -128,6 +130,19 @@ func randomCode() string {
 		panic(err)
 	}
 	return fmt.Sprintf("%04d", n.Int64())
+}
+
+// validID reports whether id has the form randomID makes.
+func validID(id string) bool {
+	if len(id) != 8 {
+		return false
+	}
+	for _, c := range []byte(id) {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func randomID() string {

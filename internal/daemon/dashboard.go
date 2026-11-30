@@ -1,0 +1,1062 @@
+package daemon
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+type section int
+
+const (
+	secActive section = iota
+	secPast
+	secNone section = -1
+)
+
+const (
+	maxPast    = 1000
+	maxNotices = 100
+	maxNotes   = 20
+	// maxHistory is how many past requests are printed on exit.
+	maxHistory = 200
+	// maxHistoryText bounds the bytes of command and of cwd printed per entry.
+	maxHistoryText = 500
+	// maxPastCommand bounds the bytes of command kept once a request is past.
+	maxPastCommand = 16 << 10
+	// maxReason bounds the cells of reason kept; reasonLines the lines shown.
+	maxReason   = 2000
+	reasonLines = 3
+	// pastLines bounds a past command's lines unless Past is expanded.
+	pastLines = 3
+	// labelWidth is the width of field labels like "command: ".
+	labelWidth = 9
+	minWidth   = 40
+	minHeight  = 10
+)
+
+// Alternate screen, hidden cursor, no autowrap (an overlong line is clipped
+// instead of pushing the others down), and mouse clicks and wheel reported in
+// SGR encoding.
+const (
+	enterScreen = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
+	leaveScreen = "\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l"
+)
+
+const (
+	sgrDim    = "2"
+	sgrButton = "7"
+)
+
+type note struct {
+	at  time.Time
+	msg string
+}
+
+// entry is a request as the dashboard shows it. Its text is already escaped.
+type entry struct {
+	id       string
+	reason   string
+	command  string
+	cwd      string
+	from     string
+	warnings []string
+	// code is only kept while the request is pending.
+	code    string
+	expires time.Time
+	started time.Time // zero while pending
+	ended   time.Time
+	outcome outcome
+	result  string
+	// commandCut is how many bytes of a past request's command were dropped.
+	commandCut int
+	notes      []note
+	// notice marks a daemon message that isn't about a known request; alert
+	// marks a daemon-wide problem. repeat counts identical notices in a row.
+	notice bool
+	alert  bool
+	repeat int
+	// lines caches the entry's rendered lines for width linesW.
+	lines  [][]seg
+	linesW int
+}
+
+func (e *entry) addNote(msg string) {
+	e.notes = append(e.notes, note{time.Now(), msg})
+	if len(e.notes) > maxNotes {
+		e.notes = slices.Delete(e.notes, 0, len(e.notes)-maxNotes)
+	}
+	e.linesW = 0
+}
+
+// button is a clickable region of the last frame.
+type button struct {
+	row, col0, col1 int // 1-based row, columns [col0, col1)
+	sec             section
+}
+
+// dashboard is the full-screen view: active requests (pending and running)
+// on top, past ones below. Either can be expanded to fill the window.
+type dashboard struct {
+	out, in *os.File
+	color   bool
+
+	mu       sync.Mutex
+	socket   string
+	active   []*entry // oldest first, so entries don't move under the reader
+	past     []*entry // newest first
+	alertMsg string
+	expanded section
+	focus    section
+	scroll   [2]int
+	width    int
+	height   int
+	// From the last frame, for mouse input.
+	buttons []button
+	areas   [2][2]int // 1-based first and last row of each section, zero if hidden
+	heads   [2][]int  // line of each entry's first line, per section
+	// prev holds the rows last written, so unchanged rows aren't rewritten
+	// (which would clear a text selection in them).
+	prev  []string
+	prevW int
+
+	redraw chan struct{}
+	quit   chan struct{}
+	done   chan struct{}
+	saved  *syscall.Termios
+}
+
+// newDashboard returns a dashboard if w and stdin are the terminal we're in
+// the foreground of, else nil.
+func newDashboard(w io.Writer) *dashboard {
+	out, ok := w.(*os.File)
+	if !ok || !isForegroundTerminal(out) || !isForegroundTerminal(os.Stdin) {
+		return nil
+	}
+	d := newDashboardState()
+	d.out, d.in = out, os.Stdin
+	d.color = os.Getenv("NO_COLOR") == ""
+	return d
+}
+
+func newDashboardState() *dashboard {
+	return &dashboard{
+		expanded: secNone,
+		focus:    secActive,
+		width:    80,
+		height:   24,
+		redraw:   make(chan struct{}, 1),
+		quit:     make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+}
+
+func (d *dashboard) start(socket string) {
+	d.mu.Lock()
+	d.socket = sanitize(socket)
+	d.mu.Unlock()
+	if t, err := getTermios(d.in); err == nil {
+		d.saved = t
+		raw := *t
+		// Keys without Enter and echo. ISIG stays, so Ctrl-C stops the daemon,
+		// but Ctrl-Z and Ctrl-\ are off: they'd leave the screen in this mode
+		// (and a stopped daemon hangs the agents). No XON/XOFF, so Ctrl-S
+		// can't freeze it.
+		raw.Lflag &^= syscall.ICANON | syscall.ECHO
+		raw.Iflag &^= syscall.IXON
+		raw.Cc[syscall.VMIN] = 1
+		raw.Cc[syscall.VTIME] = 0
+		raw.Cc[syscall.VSUSP] = 0
+		raw.Cc[syscall.VQUIT] = 0
+		setTermios(d.in, &raw, false)
+	}
+	io.WriteString(d.out, enterScreen)
+	go d.readInput()
+	go d.loop()
+}
+
+// stopTimeout bounds each wait for the terminal when stopping.
+var stopTimeout = 2 * time.Second
+
+// stop restores the terminal and prints the past requests, so a record stays
+// in the scrollback.
+func (d *dashboard) stop() {
+	close(d.quit)
+	// Give up on a terminal that doesn't take output, rather than hang.
+	stuck := false
+	select {
+	case <-d.done:
+	case <-time.After(stopTimeout):
+		stuck = true
+	}
+	// Restoring the terminal from the background would stop us.
+	signal.Ignore(syscall.SIGTTOU)
+	d.mu.Lock()
+	out := leaveScreen + d.history()
+	d.mu.Unlock()
+	written := make(chan struct{})
+	go func() {
+		io.WriteString(d.out, out)
+		close(written)
+	}()
+	select {
+	case <-written:
+	case <-time.After(stopTimeout):
+		stuck = true
+	}
+	if d.saved != nil {
+		// Also drop queued input, like mouse reports, so it doesn't reach the
+		// shell. That waits for output to drain, so not on a stuck terminal.
+		setTermios(d.in, d.saved, !stuck)
+	}
+}
+
+// history lists the past requests, oldest first. d.mu must be held.
+func (d *dashboard) history() string {
+	var b strings.Builder
+	b.WriteString("Agent Elevator stopped.\n")
+	n := min(len(d.past), maxHistory)
+	if len(d.past) > n {
+		fmt.Fprintf(&b, "(%d older entries not shown)\n", len(d.past)-n)
+	}
+	for _, e := range slices.Backward(d.past[:n]) {
+		at := e.ended.Format("15:04:05")
+		if e.notice {
+			fmt.Fprintf(&b, "[%s] %s\n", at, e.noticeText())
+			continue
+		}
+		fmt.Fprintf(&b, "[%s] %s: %s: %s", at, e.id, e.result, clipBytes(e.command, maxHistoryText, e.commandCut))
+		if e.cwd != "" {
+			fmt.Fprintf(&b, " (in %s)", clipBytes(e.cwd, maxHistoryText, 0))
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// runePrefix cuts s to at most n bytes, on a rune boundary.
+func runePrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// clipBytes cuts s to at most n bytes and notes how many are missing,
+// counting more that were cut before.
+func clipBytes(s string, n, more int) string {
+	p := runePrefix(s, n)
+	if more += len(s) - len(p); more > 0 {
+		p += fmt.Sprintf(" … (%d more bytes)", more)
+	}
+	return p
+}
+
+// changed schedules a redraw.
+func (d *dashboard) changed() {
+	select {
+	case d.redraw <- struct{}{}:
+	default:
+	}
+}
+
+func (d *dashboard) loop() {
+	defer close(d.done)
+	winch := make(chan os.Signal, 1)
+	signal.Notify(winch, syscall.SIGWINCH)
+	defer signal.Stop(winch)
+	for {
+		d.draw()
+		select {
+		case <-d.quit:
+			return
+		case <-d.redraw:
+		case <-winch:
+		}
+	}
+}
+
+// draw renders a frame. The terminal write happens without d.mu, so a stuck
+// terminal can't block the daemon.
+func (d *dashboard) draw() {
+	w, h, err := termSize(d.out)
+	if err != nil || w <= 0 || h <= 0 {
+		w, h = 80, 24
+	}
+	d.mu.Lock()
+	d.width, d.height = w, h
+	frame := d.encode(d.frame())
+	d.mu.Unlock()
+	if len(frame) > 0 {
+		d.out.Write(frame)
+	}
+}
+
+func (d *dashboard) request(p *pending) {
+	e := &entry{
+		id:      p.id,
+		reason:  shortReason(p.reason),
+		command: quoteArgv(p.argv),
+		cwd:     quoteArg(p.cwd),
+		from:    sanitize(p.peer.String()),
+		code:    p.code,
+		expires: p.expires,
+	}
+	for _, w := range p.warnings {
+		e.warnings = append(e.warnings, sanitize(w))
+	}
+	d.mu.Lock()
+	d.active = append(d.active, e)
+	d.mu.Unlock()
+	d.changed()
+}
+
+// shortReason escapes the reason, collapses runs of white space (padding
+// could otherwise push the rest of the request out of view) and bounds it.
+func shortReason(reason string) string {
+	s, _, cut := clipText(sanitize(reason), maxReason)
+	s = strings.Join(strings.Fields(s), " ")
+	if cut {
+		s += "…"
+	}
+	return strings.Clone(s)
+}
+
+func (d *dashboard) running(id string) {
+	d.mu.Lock()
+	if i := d.activeIndex(id); i >= 0 {
+		e := d.active[i]
+		e.started = time.Now()
+		e.code = ""
+		e.linesW = 0
+	}
+	d.mu.Unlock()
+	d.changed()
+}
+
+func (d *dashboard) finished(id string, o outcome, format string, args ...any) {
+	msg := sanitize(fmt.Sprintf(format, args...))
+	d.mu.Lock()
+	var e *entry
+	if i := d.activeIndex(id); i >= 0 {
+		e = d.active[i]
+		d.active = slices.Delete(d.active, i, i+1)
+	} else {
+		e = &entry{id: sanitize(id)}
+	}
+	e.code, e.from, e.warnings = "", "", nil
+	if p := runePrefix(e.command, maxPastCommand); len(p) < len(e.command) {
+		e.commandCut = len(e.command) - len(p)
+		e.command = strings.Clone(p)
+	}
+	e.ended, e.outcome, e.result = time.Now(), o, msg
+	e.linesW = 0
+	d.addPast(e)
+	d.mu.Unlock()
+	d.changed()
+}
+
+func (d *dashboard) event(id, format string, args ...any) {
+	msg := sanitize(fmt.Sprintf(format, args...))
+	d.mu.Lock()
+	if e := d.find(id); e != nil {
+		e.addNote(msg)
+	} else {
+		if id != "-" {
+			msg = sanitize(id) + ": " + msg
+		}
+		d.addNotice(msg, false)
+	}
+	d.mu.Unlock()
+	d.changed()
+}
+
+func (d *dashboard) alert(format string, args ...any) {
+	msg := sanitize(fmt.Sprintf(format, args...))
+	d.mu.Lock()
+	d.alertMsg = msg
+	d.addNotice(msg, true)
+	d.mu.Unlock()
+	d.changed()
+}
+
+func (d *dashboard) activeIndex(id string) int {
+	return slices.IndexFunc(d.active, func(e *entry) bool { return e.id == id })
+}
+
+// find returns the active or past request with id.
+func (d *dashboard) find(id string) *entry {
+	if i := d.activeIndex(id); i >= 0 {
+		return d.active[i]
+	}
+	if i := slices.IndexFunc(d.past, func(e *entry) bool { return !e.notice && e.id == id }); i >= 0 {
+		return d.past[i]
+	}
+	return nil
+}
+
+// addNotice adds a daemon message to Past, or counts it if it repeats the
+// last one.
+func (d *dashboard) addNotice(msg string, alert bool) {
+	if len(d.past) > 0 {
+		if p := d.past[0]; p.notice && p.alert == alert && p.result == msg {
+			p.repeat++
+			p.ended = time.Now()
+			p.linesW = 0
+			return
+		}
+	}
+	d.addPast(&entry{notice: true, alert: alert, ended: time.Now(), result: msg, repeat: 1})
+}
+
+// addPast puts e on top of Past. Requests and notices have their own limits,
+// so a flood of notices can't push the requests out.
+func (d *dashboard) addPast(e *entry) {
+	d.past = slices.Insert(d.past, 0, e)
+	limit := maxPast
+	if e.notice {
+		limit = maxNotices
+	}
+	n := 0
+	for i, p := range d.past {
+		if p.notice != e.notice {
+			continue
+		}
+		if n++; n > limit {
+			d.past = slices.Delete(d.past, i, i+1)
+			break
+		}
+	}
+}
+
+func (e *entry) noticeText() string {
+	if e.repeat > 1 {
+		return fmt.Sprintf("%s (%d times)", e.result, e.repeat)
+	}
+	return e.result
+}
+
+// Rendering. A frame is a list of rows, each made of styled segments.
+
+type seg struct{ text, sgr string }
+
+// row is one screen row: left is drawn from the first column and right flush
+// with the right edge, so borders stay in place whatever width the terminal
+// gives the text on the left.
+type row struct{ left, right []seg }
+
+// block is one entry's lines in a section: an optional blank line, an
+// optional head that changes every frame, and the cached body.
+type block struct {
+	gap  bool
+	head []seg
+	body [][]seg
+}
+
+func (b block) len() int {
+	n := len(b.body)
+	if b.gap {
+		n++
+	}
+	if b.head != nil {
+		n++
+	}
+	return n
+}
+
+func (b block) line(i int) []seg {
+	if b.gap {
+		if i == 0 {
+			return nil
+		}
+		i--
+	}
+	if b.head != nil {
+		if i == 0 {
+			return b.head
+		}
+		i--
+	}
+	return b.body[i]
+}
+
+// cells is the width of s, an escaped string, counting non-ASCII runes as two
+// cells: at least what a terminal draws. Lines wrapped by this never overflow,
+// so no agent-controlled text gets clipped.
+func cells(s string) int {
+	n := 0
+	for _, r := range s {
+		n += runeCells(r)
+	}
+	return n
+}
+
+func runeCells(r rune) int {
+	if r < utf8.RuneSelf {
+		return 1
+	}
+	return 2
+}
+
+// clipText returns the longest prefix of s that fits in w cells, its width,
+// and whether anything was cut. It only looks at that prefix.
+func clipText(s string, w int) (string, int, bool) {
+	n := 0
+	for i, r := range s {
+		if n+runeCells(r) > w {
+			return s[:i], n, true
+		}
+		n += runeCells(r)
+	}
+	return s, n, false
+}
+
+// wrap splits s into lines of at most w cells. With words it breaks after the
+// last space that fits, else anywhere, so commands show exactly as they are.
+func wrap(s string, w int, words bool) []string {
+	w = max(w, 2)
+	var lines []string
+	start, n, space := 0, 0, -1
+	for i, r := range s {
+		c := runeCells(r)
+		if n+c > w {
+			cut := i
+			if words && space > start {
+				cut = space
+			}
+			lines = append(lines, s[start:cut])
+			start, n, space = cut, cells(s[cut:i]), -1
+			if n+c > w {
+				lines = append(lines, s[start:i])
+				start, n = i, 0
+			}
+		}
+		n += c
+		if r == ' ' {
+			space = i + 1
+		}
+	}
+	return append(lines, s[start:])
+}
+
+// ellipsize ends s with "…", cutting it to fit in w cells.
+func ellipsize(s string, w int) string {
+	p, _, _ := clipText(s, w-2)
+	return p + "…"
+}
+
+// clipSegs shortens segs to w cells, ending in "…" if anything was cut.
+func clipSegs(segs []seg, w int) []seg {
+	var out []seg
+	for _, s := range segs {
+		p, n, cut := clipText(s.text, w)
+		if !cut {
+			out = append(out, s)
+			w -= n
+			continue
+		}
+		if w > 2 {
+			out = append(out, seg{ellipsize(p, w), s.sgr})
+		}
+		break
+	}
+	return out
+}
+
+func segsLen(segs []seg) int {
+	n := 0
+	for _, s := range segs {
+		n += utf8.RuneCountInString(s.text)
+	}
+	return n
+}
+
+// frame lays out the screen. d.mu must be held.
+// Nothing on screen changes with time alone: rewriting a row would clear a
+// text selection in some terminals, so the code must stay put to be copied.
+func (d *dashboard) frame() []row {
+	d.buttons = d.buttons[:0]
+	d.areas = [2][2]int{}
+	if d.width < minWidth || d.height < minHeight {
+		rows := []row{
+			{left: clipSegs([]seg{{"Terminal too small for Agent Elevator.", "1"}}, d.width)},
+			{left: clipSegs([]seg{{fmt.Sprintf("Needs %dx%d, is %dx%d.", minWidth, minHeight, d.width, d.height), ""}}, d.width)},
+		}
+		return rows[:min(len(rows), d.height)]
+	}
+
+	rows := []row{d.header()}
+	if d.alertMsg != "" {
+		rows = append(rows, row{left: clipSegs([]seg{{" " + d.alertMsg, "1;31"}}, d.width)})
+	}
+	avail := d.height - len(rows) - 1
+	top := len(rows)
+	if d.expanded == secNone {
+		half := (avail + 1) / 2
+		rows = append(rows, d.box(secActive, top, half)...)
+		rows = append(rows, d.box(secPast, top+half, avail-half)...)
+	} else {
+		rows = append(rows, d.box(d.expanded, top, avail)...)
+	}
+	rows = append(rows, row{left: clipSegs([]seg{{
+		" shift+drag select  a/p expand  esc collapse  n/N next/prev  g/G top/end", sgrDim,
+	}}, d.width)})
+	return rows
+}
+
+func (d *dashboard) header() row {
+	pending, running := 0, 0
+	for _, e := range d.active {
+		if e.started.IsZero() {
+			pending++
+		} else {
+			running++
+		}
+	}
+	var right []seg
+	if pending > 0 {
+		right = append(right, seg{fmt.Sprintf("%d pending", pending), "1;33"}, seg{" ", ""})
+	}
+	if running > 0 {
+		right = append(right, seg{"  ", ""}, seg{fmt.Sprintf("%d running", running), "1;36"}, seg{" ", ""})
+	}
+	left := clipSegs([]seg{{" Agent Elevator ", "1;7"}, {" " + d.socket, sgrDim}}, d.width-segsLen(right)-1)
+	return row{left, right}
+}
+
+// box draws section sec on h rows from 0-based row top.
+func (d *dashboard) box(sec section, top, h int) []row {
+	if h <= 0 {
+		return nil
+	}
+	border := sgrDim
+	if d.focus == sec {
+		border = "1;36"
+	}
+	title, n := " Active", len(d.active)
+	if sec == secPast {
+		title, n = " Past", len(d.past)
+	}
+	title += fmt.Sprintf(" (%d) ", n)
+	label := "[ expand ]"
+	if d.expanded == sec {
+		label = "[ collapse ]"
+	}
+
+	right := []seg{{label, sgrButton}, {"─┐", border}}
+	fill := d.width - 2 - len(title) - segsLen(right)
+	rows := []row{{
+		left:  []seg{{"┌─", border}, {title, "1"}, {strings.Repeat("─", max(fill, 0)), border}},
+		right: right,
+	}}
+	col0 := d.width - segsLen(right) + 1
+	d.buttons = append(d.buttons, button{top + 1, col0, col0 + len(label), sec})
+	d.areas[sec] = [2]int{top + 1, top + h}
+	if h == 1 {
+		return rows
+	}
+
+	cw := d.width - 4
+	var blocks []block
+	if sec == secActive {
+		blocks = d.activeBlocks(cw)
+	} else {
+		blocks = d.pastBlocks(cw)
+	}
+	total := 0
+	d.heads[sec] = d.heads[sec][:0]
+	for _, b := range blocks {
+		if b.gap {
+			total++
+		}
+		d.heads[sec] = append(d.heads[sec], total)
+		total += b.len()
+		if b.gap {
+			total--
+		}
+	}
+	inner := h - 2
+	maxScroll := max(total-inner, 0)
+	d.scroll[sec] = min(max(d.scroll[sec], 0), maxScroll)
+	off := d.scroll[sec]
+	bi, li := 0, off
+	for bi < len(blocks) && li >= blocks[bi].len() {
+		li -= blocks[bi].len()
+		bi++
+	}
+	for range inner {
+		r := row{left: []seg{{"│ ", border}}, right: []seg{{" │", border}}}
+		if bi < len(blocks) {
+			r.left = append(r.left, clipSegs(blocks[bi].line(li), cw)...)
+			if li++; li >= blocks[bi].len() {
+				bi, li = bi+1, 0
+			}
+		}
+		rows = append(rows, r)
+	}
+
+	info, infoSGR := "", border
+	if maxScroll > 0 {
+		info = fmt.Sprintf(" lines %d-%d of %d ", off+1, off+inner, total)
+		if off < maxScroll {
+			info = fmt.Sprintf(" lines %d-%d of %d, more below ", off+1, off+inner, total)
+			infoSGR = "1;33"
+		}
+	}
+	right = []seg{{info, infoSGR}, {"─┘", border}}
+	fill = d.width - 1 - segsLen(right)
+	rows = append(rows, row{left: []seg{{"└" + strings.Repeat("─", max(fill, 0)), border}}, right: right})
+	return rows
+}
+
+func (d *dashboard) activeBlocks(w int) []block {
+	if len(d.active) == 0 {
+		return []block{{body: [][]seg{{{"No pending or running requests.", sgrDim}}}}}
+	}
+	blocks := make([]block, len(d.active))
+	for i, e := range d.active {
+		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.activeBody(w)}
+	}
+	return blocks
+}
+
+func (e *entry) activeHead(w int) []seg {
+	if e.started.IsZero() {
+		return clipSegs([]seg{{"PENDING", "1;33"}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}, w)
+	}
+	return clipSegs([]seg{{"RUNNING", "1;36"}, {"  " + e.id, "1"}, {"   started " + e.started.Format("15:04:05"), sgrDim}}, w)
+}
+
+// activeBody shows every field in full, wrapped: the user approves what they
+// see here. The code comes last, after everything it approves.
+func (e *entry) activeBody(w int) [][]seg {
+	if e.linesW == w {
+		return e.lines
+	}
+	pending := e.started.IsZero()
+	var lines [][]seg
+	field := func(label, labelSGR string, values []string, sgr string) {
+		for i, v := range values {
+			if i > 0 {
+				label = ""
+			}
+			lines = append(lines, []seg{{fmt.Sprintf("%-*s", labelWidth, label), labelSGR}, {v, sgr}})
+		}
+	}
+	vw := w - labelWidth
+	if e.reason != "" {
+		r := wrap(e.reason, vw, true)
+		if len(r) > reasonLines {
+			r = r[:reasonLines]
+			r[reasonLines-1] = ellipsize(r[reasonLines-1], vw)
+		}
+		field("reason:", sgrDim, r, "")
+	}
+	field("command:", sgrDim, wrap(e.command, vw, false), "1")
+	field("cwd:", sgrDim, wrap(e.cwd, vw, false), "")
+	if pending {
+		field("from:", sgrDim, wrap(e.from, vw, false), "")
+		for _, wr := range e.warnings {
+			field("warning:", "1;33", wrap(wr, vw, true), "33")
+		}
+	}
+	for _, n := range e.notes {
+		field("note:", sgrDim, wrap(n.at.Format("15:04:05")+" "+n.msg, vw, true), "")
+	}
+	if pending {
+		lines = append(lines, clipSegs([]seg{
+			{"code for " + e.id + ": ", "1"}, {e.code, "1;32"},
+			{"   only share it if you want to run this command", sgrDim},
+		}, w))
+	}
+	e.lines, e.linesW = lines, w
+	return lines
+}
+
+func (d *dashboard) pastBlocks(w int) []block {
+	if len(d.past) == 0 {
+		return []block{{body: [][]seg{{{"Nothing yet.", sgrDim}}}}}
+	}
+	blocks := make([]block, len(d.past))
+	full := d.expanded == secPast
+	for i, e := range d.past {
+		blocks[i] = block{body: e.pastBody(w, full)}
+	}
+	return blocks
+}
+
+// pastBody shows the result, the command and the rest shortened. With full
+// (Past expanded) the command is whole, or what's kept of it, else at most
+// pastLines lines.
+func (e *entry) pastBody(w int, full bool) [][]seg {
+	key := w
+	if full {
+		key = -w
+	}
+	if e.linesW == key {
+		return e.lines
+	}
+	at := seg{e.ended.Format("15:04:05") + "  ", sgrDim}
+	var lines [][]seg
+	if e.notice {
+		sgr := "33"
+		if e.alert {
+			sgr = "1;31"
+		}
+		lines = [][]seg{clipSegs([]seg{at, {e.noticeText(), sgr}}, w)}
+	} else {
+		mark, sgr := "✘ ", "31"
+		switch e.outcome {
+		case outcomeOK:
+			mark, sgr = "✔ ", "32"
+		case outcomeDropped:
+			mark, sgr = "○ ", sgrDim
+		}
+		lines = append(lines, clipSegs([]seg{at, {e.id + "  ", "1"}, {mark + e.result, sgr}}, w))
+		pad := seg{strings.Repeat(" ", 10), ""}
+		if e.command != "" {
+			cmd := wrap(e.command, w-10, false)
+			if !full && len(cmd) > pastLines {
+				more := len(cmd) - pastLines
+				cmd = cmd[:pastLines]
+				cmd[pastLines-1] = ellipsize(cmd[pastLines-1], w-10)
+				lines = appendLines(lines, pad, cmd, "")
+				lines = append(lines, []seg{pad, {fmt.Sprintf("(%d more lines, expand Past to see them)", more), sgrDim}})
+			} else {
+				lines = appendLines(lines, pad, cmd, "")
+				if e.commandCut > 0 {
+					lines = append(lines, []seg{pad, {fmt.Sprintf("(%d more bytes not kept)", e.commandCut), sgrDim}})
+				}
+			}
+		}
+		if e.cwd != "" {
+			lines = append(lines, clipSegs([]seg{pad, {"in " + e.cwd, sgrDim}}, w))
+		}
+		if e.reason != "" {
+			lines = append(lines, clipSegs([]seg{pad, {e.reason, sgrDim}}, w))
+		}
+		for _, n := range e.notes {
+			lines = append(lines, clipSegs([]seg{pad, {"note: " + n.at.Format("15:04:05") + " " + n.msg, sgrDim}}, w))
+		}
+	}
+	e.lines, e.linesW = lines, key
+	return lines
+}
+
+func appendLines(lines [][]seg, pad seg, texts []string, sgr string) [][]seg {
+	for _, t := range texts {
+		lines = append(lines, []seg{pad, {t, sgr}})
+	}
+	return lines
+}
+
+// encode turns rows into terminal output, as one synchronized update of the
+// rows that changed since the last call. d.mu must be held.
+func (d *dashboard) encode(rows []row) []byte {
+	full := d.prevW != d.width || len(d.prev) != d.height
+	if full {
+		d.prev, d.prevW = make([]string, d.height), d.width
+	}
+	var b bytes.Buffer
+	for i := range d.height {
+		var r bytes.Buffer
+		fmt.Fprintf(&r, "\x1b[%d;1H\x1b[2K", i+1)
+		if i < len(rows) {
+			d.writeSegs(&r, rows[i].left)
+			if right := rows[i].right; len(right) > 0 {
+				fmt.Fprintf(&r, "\x1b[%d;%dH", i+1, max(d.width-segsLen(right)+1, 1))
+				d.writeSegs(&r, right)
+			}
+		}
+		if !full && r.String() == d.prev[i] {
+			continue
+		}
+		d.prev[i] = r.String()
+		b.Write(r.Bytes())
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	return slices.Concat([]byte("\x1b[?2026h"), b.Bytes(), []byte("\x1b[?2026l"))
+}
+
+func (d *dashboard) writeSegs(b *bytes.Buffer, segs []seg) {
+	for _, s := range segs {
+		if d.color && s.sgr != "" {
+			b.WriteString("\x1b[" + s.sgr + "m" + s.text + "\x1b[0m")
+		} else {
+			b.WriteString(s.text)
+		}
+	}
+}
+
+// Input.
+
+func (d *dashboard) readInput() {
+	buf := make([]byte, 256)
+	var rest []byte
+	for {
+		n, err := d.in.Read(buf)
+		if err != nil {
+			return
+		}
+		d.mu.Lock()
+		rest = slices.Clone(d.input(append(rest, buf[:n]...)))
+		d.mu.Unlock()
+		d.changed()
+	}
+}
+
+// input handles the keys and mouse reports in b. It returns an escape
+// sequence cut off at the end of b, for the next read to complete. A lone ESC
+// is the Esc key when it arrives by itself. d.mu must be held.
+func (d *dashboard) input(b []byte) []byte {
+	if len(b) == 1 && b[0] == 0x1b {
+		d.key("esc")
+		return nil
+	}
+	for len(b) > 0 {
+		n := d.inputOne(b)
+		if n == 0 {
+			if len(b) > 32 {
+				return nil // not a sequence we know: drop it
+			}
+			return b
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+// inputOne handles the key or escape sequence at the start of b and returns
+// its length, or 0 if b ends before the sequence does.
+func (d *dashboard) inputOne(b []byte) int {
+	if b[0] != 0x1b {
+		d.key(string(b[0]))
+		return 1
+	}
+	if len(b) == 1 {
+		return 0
+	}
+	if b[1] != '[' && b[1] != 'O' {
+		d.key("esc")
+		return 1
+	}
+	if b[1] == '[' && len(b) > 2 && b[2] == '<' {
+		end := bytes.IndexAny(b, "Mm")
+		if end < 0 {
+			return 0
+		}
+		d.mouse(string(b[3:end]), b[end] == 'M')
+		return end + 1
+	}
+	// CSI or SS3: parameters, then a final byte.
+	for i := 2; i < len(b); i++ {
+		if b[i] >= 0x40 && b[i] <= 0x7e {
+			d.key("csi:" + string(b[2:i+1]))
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func (d *dashboard) key(k string) {
+	page := max(d.areas[d.focus][1]-d.areas[d.focus][0]-1, 1)
+	switch k {
+	case "a":
+		d.toggle(secActive)
+	case "p":
+		d.toggle(secPast)
+	case "esc":
+		d.expanded = secNone
+	case "\t", "csi:Z":
+		if d.expanded == secNone {
+			d.focus = 1 - d.focus
+		}
+	case "\x0c": // Ctrl-L: redraw everything
+		d.prev = nil
+	case "k", "csi:A":
+		d.scroll[d.focus]--
+	case "j", "csi:B":
+		d.scroll[d.focus]++
+	case "csi:5~":
+		d.scroll[d.focus] -= page
+	case "csi:6~", " ":
+		d.scroll[d.focus] += page
+	case "n": // next entry
+		if i := slices.IndexFunc(d.heads[d.focus], func(h int) bool { return h > d.scroll[d.focus] }); i >= 0 {
+			d.scroll[d.focus] = d.heads[d.focus][i]
+		}
+	case "N": // previous entry
+		for _, h := range slices.Backward(d.heads[d.focus]) {
+			if h < d.scroll[d.focus] {
+				d.scroll[d.focus] = h
+				break
+			}
+		}
+	case "g", "csi:H", "csi:1~":
+		d.scroll[d.focus] = 0
+	case "G", "csi:F", "csi:4~":
+		d.scroll[d.focus] = math.MaxInt32 // clamped by the next frame
+	}
+	d.scroll[d.focus] = max(d.scroll[d.focus], 0)
+}
+
+// toggle expands sec, or collapses it if it is expanded.
+func (d *dashboard) toggle(sec section) {
+	if d.expanded == sec {
+		d.expanded = secNone
+	} else {
+		d.expanded = sec
+	}
+	d.focus = sec
+}
+
+// mouse handles an SGR mouse report: "button;column;row".
+func (d *dashboard) mouse(params string, press bool) {
+	f := strings.Split(params, ";")
+	if len(f) != 3 || !press {
+		return
+	}
+	btn, err1 := strconv.Atoi(f[0])
+	x, err2 := strconv.Atoi(f[1])
+	y, err3 := strconv.Atoi(f[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return
+	}
+	sec := secNone
+	for s, a := range d.areas {
+		if a[0] != 0 && y >= a[0] && y <= a[1] {
+			sec = section(s)
+		}
+	}
+	switch btn &^ (4 | 8 | 16) { // ignore shift, meta, ctrl
+	case 0: // left click
+		for _, b := range d.buttons {
+			if y == b.row && x >= b.col0 && x < b.col1 {
+				d.toggle(b.sec)
+				return
+			}
+		}
+		if sec != secNone {
+			d.focus = sec
+		}
+	case 64, 65: // wheel up, down
+		if sec != secNone {
+			d.scroll[sec] = max(d.scroll[sec]+(btn&1*2-1)*3, 0)
+		}
+	}
+}

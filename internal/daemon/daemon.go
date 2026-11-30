@@ -55,7 +55,7 @@ func DefaultConfig() Config {
 type Server struct {
 	cfg Config
 	uid int
-	ui  *ui
+	ui  view
 
 	mu       sync.Mutex
 	reqs     map[string]*pending
@@ -65,7 +65,7 @@ type Server struct {
 }
 
 func New(cfg Config) *Server {
-	return &Server{cfg: cfg, uid: os.Getuid(), ui: newUI(cfg.Out), reqs: map[string]*pending{}}
+	return &Server{cfg: cfg, uid: os.Getuid(), ui: newView(cfg.Out), reqs: map[string]*pending{}}
 }
 
 // ListenAndServe listens on cfg.SocketPath and serves until ctx is done.
@@ -130,7 +130,8 @@ func (s *Server) Serve(ctx context.Context, ln *net.UnixListener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 
-	s.ui.started(ln.Addr().String())
+	s.ui.start(ln.Addr().String())
+	defer s.ui.stop()
 	for {
 		conn, err := ln.AcceptUnix()
 		if err != nil {
@@ -172,6 +173,13 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
+
+	// Ids are echoed to the terminal: refuse any not of our making.
+	if (req.Op == proto.OpExec || req.Op == proto.OpCancel) && !validID(req.ID) {
+		s.ui.event("-", "%s refused: malformed request id", req.Op)
+		replyError(conn, "unknown or expired request")
+		return
+	}
 
 	switch req.Op {
 	case proto.OpRequest:
@@ -218,6 +226,6 @@ func (s *Server) handleCancel(conn net.Conn, req proto.Request, pr peer) {
 		replyError(conn, "unknown or expired request")
 		return
 	}
-	s.ui.event(req.ID, "cancelled by pid %d", pr.PID)
+	s.ui.finished(req.ID, outcomeDropped, "cancelled by pid %d", pr.PID)
 	json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: req.ID})
 }

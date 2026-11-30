@@ -499,3 +499,19 @@ func TestNotifyStopsWhenNotPending(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedIDRefused(t *testing.T) {
+	_, out := startServer(t, nil)
+	for _, id := range []string{"", "nope", "DEADBEEF", "deadbeef  ✔ exited with 0", strings.Repeat("a", 1000)} {
+		if err := client.Cancel(id); err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+			t.Errorf("cancel %q: got %v", id, err)
+		}
+		if _, err := client.Exec(id, "0000", &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "unknown or expired") {
+			t.Errorf("exec %q: got %v", id, err)
+		}
+	}
+	waitFor(t, out, "-: exec refused: malformed request id")
+	if strings.Contains(out.String(), "aaaa") || strings.Contains(out.String(), "exited with 0") {
+		t.Errorf("malformed id echoed:\n%s", out.String())
+	}
+}

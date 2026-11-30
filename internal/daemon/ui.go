@@ -16,53 +16,96 @@ import (
 	"unicode/utf8"
 )
 
-// ui writes to the user's terminal. Everything the agent controls (argv, cwd,
+// outcome classifies how a request left the active ones.
+type outcome int
+
+const (
+	outcomeOK      outcome = iota // exited with 0
+	outcomeFailed                 // exited non-zero or failed to start
+	outcomeKilled                 // process group killed
+	outcomeDropped                // never ran: expired, cancelled or revoked
+)
+
+// view is the user's terminal. Everything the agent controls (argv, cwd,
 // reason, process names, errors) goes through sanitize or quoteArg so it can't
 // inject terminal escapes or hide text.
-type ui struct {
+type view interface {
+	// start and stop bracket Serve.
+	start(socket string)
+	stop()
+	// request shows a new pending request and its code.
+	request(p *pending)
+	// running marks a request approved and its command started.
+	running(id string)
+	// finished marks a request done: its command ended, or it was dropped.
+	finished(id string, o outcome, format string, args ...any)
+	// event notes something about a request, or the daemon with id "-".
+	event(id, format string, args ...any)
+	// alert reports a daemon-wide problem.
+	alert(format string, args ...any)
+}
+
+// newView returns the dashboard when w is the foreground terminal, else a log.
+func newView(w io.Writer) view {
+	if d := newDashboard(w); d != nil {
+		return d
+	}
+	return newLogView(w)
+}
+
+// logView prints one line per event, for when the daemon has no terminal.
+type logView struct {
 	mu    sync.Mutex
 	w     io.Writer
 	color bool
 }
 
-func newUI(w io.Writer) *ui {
+func newLogView(w io.Writer) *logView {
 	color := false
 	if f, ok := w.(*os.File); ok && os.Getenv("NO_COLOR") == "" {
 		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 			color = true
 		}
 	}
-	return &ui{w: w, color: color}
+	return &logView{w: w, color: color}
 }
 
-func (u *ui) style(sgr, s string) string {
+func (u *logView) style(sgr, s string) string {
 	if !u.color {
 		return s
 	}
 	return "\x1b[" + sgr + "m" + s + "\x1b[0m"
 }
 
-func (u *ui) write(s string) {
+func (u *logView) write(s string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	io.WriteString(u.w, s)
 }
 
-func (u *ui) started(path string) {
+func (u *logView) start(path string) {
 	u.write(fmt.Sprintf("Agent Elevator listening on %s\nRequests and their codes appear here. Keep this terminal out of the agents' reach.\n", sanitize(path)))
 }
 
-func (u *ui) event(id, format string, args ...any) {
+func (u *logView) stop() {}
+
+func (u *logView) running(id string) { u.event(id, "approved, running") }
+
+func (u *logView) finished(id string, _ outcome, format string, args ...any) {
+	u.event(id, format, args...)
+}
+
+func (u *logView) event(id, format string, args ...any) {
 	msg := sanitize(fmt.Sprintf(format, args...))
 	u.write(fmt.Sprintf("[%s] %s: %s\n", time.Now().Format("15:04:05"), sanitize(id), msg))
 }
 
-func (u *ui) alert(format string, args ...any) {
+func (u *logView) alert(format string, args ...any) {
 	msg := sanitize(fmt.Sprintf(format, args...))
 	u.write(u.style("1;31", fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg)) + "\n")
 }
 
-func (u *ui) request(p *pending) {
+func (u *logView) request(p *pending) {
 	var b strings.Builder
 	header := fmt.Sprintf("━━━ request %s  %s ━━━", p.id, time.Now().Format("15:04:05"))
 	fmt.Fprintf(&b, "\n%s\n", u.style("1", header))

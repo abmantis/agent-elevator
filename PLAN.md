@@ -41,6 +41,7 @@ Requests:
 - Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 15 min, max 3 wrong attempts → request deleted.
 - Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each.
 - Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Text: "Only share this code if you want to run this command."
+- In a foreground terminal: a full-screen dashboard (stdlib only, alternate screen, SGR mouse) with Active (pending + running) and Past sections, each expandable to the full window. Active fields are wrapped, never truncated. Otherwise a line log.
 - All agent-controlled text (argv, cwd, reason, process names, errors) is escaped before display: control chars, bidi/format chars, invalid UTF-8.
 - Notification via `notify-send`: title is the reason; body is the command, then the request id. No code unless `--notify-code`.
 - Notification has a `Copy code` action (`Copy 1234` with `--notify-code`) that runs `wl-copy --sensitive` with the code on stdin. notify-send waits for the click; once the request is no longer pending (run, cancelled, expired, revoked) or the daemon stops, it gets SIGINT, which closes the notification. A late click copies nothing.

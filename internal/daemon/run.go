@@ -28,7 +28,7 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 		enc.send(proto.Frame{T: proto.FrameError, Error: err.Error()})
 		return
 	}
-	s.ui.event(p.id, "approved, running")
+	s.ui.running(p.id)
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -51,7 +51,7 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
-		s.ui.event(p.id, "failed to start: %v", err)
+		s.ui.finished(p.id, outcomeFailed, "failed to start: %v", err)
 		enc.send(proto.Frame{T: proto.FrameError, Error: "failed to start: " + err.Error()})
 		return
 	}
@@ -76,16 +76,20 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 	elapsed := time.Since(start).Round(time.Millisecond)
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, errClientGone):
-		s.ui.event(p.id, "client disconnected after %s, process group killed", elapsed)
+		s.ui.finished(p.id, outcomeKilled, "client disconnected after %s, process group killed", elapsed)
 	case errors.Is(cause, errClientStalled):
-		s.ui.event(p.id, "client stopped reading output for %s, process group killed", s.cfg.OutputStall)
+		s.ui.finished(p.id, outcomeKilled, "client stopped reading output for %s, process group killed", s.cfg.OutputStall)
 	case cause != nil:
 		msg := "daemon shutting down, process group killed"
-		s.ui.event(p.id, "%s", msg)
+		s.ui.finished(p.id, outcomeKilled, "%s", msg)
 		enc.send(proto.Frame{T: proto.FrameExit, Code: 125, Error: msg})
 	default:
 		code := exitCode(cmd.ProcessState)
-		s.ui.event(p.id, "exited with %d after %s", code, elapsed)
+		o := outcomeOK
+		if code != 0 {
+			o = outcomeFailed
+		}
+		s.ui.finished(p.id, o, "exited with %d after %s", code, elapsed)
 		enc.send(proto.Frame{T: proto.FrameExit, Code: code})
 	}
 }
