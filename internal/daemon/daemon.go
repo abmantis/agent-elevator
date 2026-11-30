@@ -18,8 +18,9 @@ import (
 
 type Config struct {
 	SocketPath string
-	// Timeout kills commands running longer than this.
-	Timeout time.Duration
+	// OutputStall kills a command whose client stops reading its output for
+	// this long.
+	OutputStall time.Duration
 	// CodeTTL is how long a request stays redeemable.
 	CodeTTL time.Duration
 	// MaxAttempts is the number of wrong codes after which a request is revoked.
@@ -40,7 +41,7 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		Timeout:        15 * time.Minute,
+		OutputStall:    time.Minute,
 		CodeTTL:        15 * time.Minute,
 		MaxAttempts:    3,
 		MaxFailures:    5,

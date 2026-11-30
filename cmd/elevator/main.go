@@ -31,12 +31,12 @@ usage:
 
   elevator exec ID CODE
       Run an approved command, streaming its output. Exits with the command's
-      exit code (124: timed out, 125: elevator error).
+      exit code (125: elevator error).
 
   elevator cancel ID
       Cancel a pending request you no longer need.
 
-  elevator daemon [--timeout DURATION] [--no-notify] [--notify-code]
+  elevator daemon [--no-notify] [--notify-code]
       Run the approval daemon, outside the sandbox, in a terminal agents can't see.
 
 Commands run as your user, outside the sandbox, without a shell, with the
@@ -76,7 +76,6 @@ func exitOnError(err error) {
 func runDaemon(args []string) error {
 	cfg := daemon.DefaultConfig()
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
-	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "kill commands running longer than this")
 	noNotify := fs.Bool("no-notify", false, "don't send desktop notifications")
 	fs.BoolVar(&cfg.NotifyCode, "notify-code", false, "include the code in notifications (only if agents can't read them)")
 	fs.Parse(args)

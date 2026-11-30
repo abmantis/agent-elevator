@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -17,12 +16,12 @@ import (
 )
 
 var (
-	errTimeout    = errors.New("timed out")
-	errClientGone = errors.New("client disconnected")
+	errClientGone    = errors.New("client disconnected")
+	errClientStalled = errors.New("client stopped reading")
 )
 
 func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.Request) {
-	enc := &frameEncoder{enc: json.NewEncoder(conn)}
+	enc := &frameEncoder{conn: conn, enc: json.NewEncoder(conn)}
 
 	p, err := s.redeem(req.ID, req.Code)
 	if err != nil {
@@ -33,8 +32,6 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	ctx, cancelTimeout := context.WithTimeoutCause(ctx, s.cfg.Timeout, errTimeout)
-	defer cancelTimeout()
 
 	// The client sends nothing after the exec request, so EOF means it went away.
 	go func() {
@@ -49,8 +46,8 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
-	cmd.Stdout = frameWriter{enc, proto.FrameStdout, cancel}
-	cmd.Stderr = frameWriter{enc, proto.FrameStderr, cancel}
+	cmd.Stdout = frameWriter{enc, proto.FrameStdout, s.cfg.OutputStall, ctx.Done(), cancel}
+	cmd.Stderr = frameWriter{enc, proto.FrameStderr, s.cfg.OutputStall, ctx.Done(), cancel}
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -80,10 +77,8 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, errClientGone):
 		s.ui.event(p.id, "client disconnected after %s, process group killed", elapsed)
-	case errors.Is(cause, errTimeout):
-		msg := fmt.Sprintf("timed out after %s, process group killed", s.cfg.Timeout)
-		s.ui.event(p.id, "%s", msg)
-		enc.send(proto.Frame{T: proto.FrameExit, Code: 124, Error: msg})
+	case errors.Is(cause, errClientStalled):
+		s.ui.event(p.id, "client stopped reading output for %s, process group killed", s.cfg.OutputStall)
 	case cause != nil:
 		msg := "daemon shutting down, process group killed"
 		s.ui.event(p.id, "%s", msg)
@@ -103,35 +98,60 @@ func exitCode(ps *os.ProcessState) int {
 }
 
 // frameEncoder serializes frames from the stdout and stderr copiers. After a
-// failed write the stream may be corrupt, so it refuses further frames.
+// failed write the stream may be corrupt, so it refuses further frames with
+// the same error.
 type frameEncoder struct {
-	mu     sync.Mutex
-	enc    *json.Encoder
-	broken bool
+	mu   sync.Mutex
+	conn net.Conn
+	enc  *json.Encoder
+	err  error
 }
 
 func (e *frameEncoder) send(f proto.Frame) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.broken {
-		return errClientGone
+	return e.encodeLocked(f)
+}
+
+// sendOutput is send for command output. The write fails if the client doesn't
+// take the frame within stall, or at once if done is closed, so a client that
+// stopped reading can't keep the command blocked forever.
+func (e *frameEncoder) sendOutput(f proto.Frame, stall time.Duration, done <-chan struct{}) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.conn.SetWriteDeadline(time.Now().Add(stall))
+	// Checked after setting the deadline, so it can't undo the one set once
+	// done closed.
+	select {
+	case <-done:
+		e.conn.SetWriteDeadline(time.Now())
+	default:
 	}
-	if err := e.enc.Encode(f); err != nil {
-		e.broken = true
-		return err
+	return e.encodeLocked(f)
+}
+
+func (e *frameEncoder) encodeLocked(f proto.Frame) error {
+	if e.err == nil {
+		e.err = e.enc.Encode(f)
 	}
-	return nil
+	return e.err
 }
 
 type frameWriter struct {
 	enc    *frameEncoder
 	t      string
+	stall  time.Duration
+	done   <-chan struct{}
 	cancel context.CancelCauseFunc
 }
 
 func (w frameWriter) Write(b []byte) (int, error) {
-	if err := w.enc.send(proto.Frame{T: w.t, D: b}); err != nil {
-		w.cancel(errClientGone)
+	if err := w.enc.sendOutput(proto.Frame{T: w.t, D: b}, w.stall, w.done); err != nil {
+		cause := errClientGone
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			cause = errClientStalled
+		}
+		w.cancel(cause)
 		return 0, err
 	}
 	return len(b), nil

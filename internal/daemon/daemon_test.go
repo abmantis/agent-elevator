@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -48,6 +50,14 @@ func shortTempDir(t *testing.T) string {
 
 func startServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer) {
 	t.Helper()
+	s, out, _ := startStoppableServer(t, mod)
+	return s, out
+}
+
+// startStoppableServer is startServer that also returns a func that shuts the
+// server down, like SIGTERM does.
+func startStoppableServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer, func()) {
+	t.Helper()
 	sock := filepath.Join(shortTempDir(t), "run", "sock")
 	t.Setenv("AGENT_ELEVATOR_SOCKET", sock)
 
@@ -69,7 +79,7 @@ func startServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer) {
 	done := make(chan struct{})
 	go func() { s.Serve(ctx, ln); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
-	return s, out
+	return s, out, cancel
 }
 
 func (s *Server) codeFor(t *testing.T, id string) string {
@@ -262,29 +272,6 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
-func TestTimeout(t *testing.T) {
-	s, _ := startServer(t, func(c *Config) { c.Timeout = 200 * time.Millisecond })
-	id, err := client.Request([]string{"sleep", "30"}, "/", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	var stderr bytes.Buffer
-	exit, err := client.Exec(id, s.codeFor(t, id), &bytes.Buffer{}, &stderr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if exit != 124 {
-		t.Errorf("exit code %d, want 124", exit)
-	}
-	if !strings.Contains(stderr.String(), "timed out") {
-		t.Errorf("stderr %q", stderr.String())
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("took %s", d)
-	}
-}
-
 func TestClientDisconnectKillsCommand(t *testing.T) {
 	s, out := startServer(t, nil)
 	id, err := client.Request([]string{"sleep", "30"}, "/", "")
@@ -299,6 +286,77 @@ func TestClientDisconnectKillsCommand(t *testing.T) {
 	waitFor(t, out, id+": approved, running")
 	conn.Close()
 	waitFor(t, out, id+": client disconnected")
+}
+
+func TestStalledClientKillsCommand(t *testing.T) {
+	s, out := startServer(t, func(c *Config) { c.OutputStall = 200 * time.Millisecond })
+	id, err := client.Request([]string{"yes"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", proto.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Never read, so the daemon's writes block once the socket buffer fills.
+	json.NewEncoder(conn).Encode(proto.Request{Op: proto.OpExec, ID: id, Code: s.codeFor(t, id)})
+	waitFor(t, out, id+": client stopped reading output")
+}
+
+// With stdout and stderr both writing, the writer that finds the stream
+// already broken must see the stall too, or it could report the client as gone.
+func TestFrameEncoderRepeatsFirstError(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	enc := &frameEncoder{conn: c1, enc: json.NewEncoder(c1)}
+	frame := proto.Frame{T: proto.FrameStdout, D: []byte("x")}
+	if err := enc.sendOutput(frame, 10*time.Millisecond, nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("first send: got %v, want deadline exceeded", err)
+	}
+	// The client reads again, so only the stored error can fail the next send.
+	go io.Copy(io.Discard, c2)
+	if err := enc.sendOutput(frame, time.Second, nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("second send: got %v, want deadline exceeded", err)
+	}
+}
+
+func TestShutdownKillsCommand(t *testing.T) {
+	s, _, stop := startStoppableServer(t, nil)
+	id, err := client.Request([]string{"sh", "-c", "echo started; exec sleep 30"}, "/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := s.codeFor(t, id)
+	type result struct {
+		exit int
+		err  error
+	}
+	var stdout syncBuffer
+	var stderr bytes.Buffer
+	res := make(chan result, 1)
+	go func() {
+		exit, err := client.Exec(id, code, &stdout, &stderr)
+		res <- result{exit, err}
+	}()
+	// Output proves the command started; "approved, running" is logged before.
+	waitFor(t, &stdout, "started")
+	stop()
+	select {
+	case r := <-res:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.exit != 125 {
+			t.Errorf("exit code %d, want 125", r.exit)
+		}
+		if !strings.Contains(stderr.String(), "daemon shutting down") {
+			t.Errorf("stderr %q", stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("exec didn't return after shutdown")
+	}
 }
 
 func TestRejectsOtherUID(t *testing.T) {
