@@ -47,6 +47,29 @@ func Request(argv []string, cwd, reason string) (string, error) {
 	return resp.ID, err
 }
 
+// RequestWait submits argv for approval, calls submitted with the request id,
+// and waits for the user to approve it in the daemon's dashboard. Then it runs
+// like Exec. If the request is dropped instead (denied, expired, cancelled),
+// the error says why.
+func RequestWait(argv []string, cwd, reason string, submitted func(id string), stdout, stderr io.Writer) (int, error) {
+	conn, err := dial(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, Wait: true})
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+
+	dec := json.NewDecoder(conn)
+	var resp proto.RequestResponse
+	if err := dec.Decode(&resp); err != nil {
+		return 0, fmt.Errorf("reading response: %w", err)
+	}
+	if !resp.OK {
+		return 0, errors.New(resp.Error)
+	}
+	submitted(resp.ID)
+	return stream(dec, stdout, stderr)
+}
+
 // Cancel drops a pending request.
 func Cancel(id string) error {
 	_, err := roundTrip(proto.Request{Op: proto.OpCancel, ID: id})
@@ -64,8 +87,12 @@ func Exec(id, code string, stdout, stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	defer conn.Close()
+	return stream(json.NewDecoder(conn), stdout, stderr)
+}
 
-	dec := json.NewDecoder(conn)
+// stream copies a command's output frames to stdout and stderr and returns its
+// exit code.
+func stream(dec *json.Decoder, stdout, stderr io.Writer) (int, error) {
 	for {
 		var f proto.Frame
 		if err := dec.Decode(&f); err != nil {

@@ -61,13 +61,39 @@ func (d *dashboard) click(t *testing.T, sec section) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, b := range d.buttons {
-		if b.sec == sec {
+		if b.act == actToggle && b.sec == sec {
 			d.input(fmt.Appendf(nil, "\x1b[<0;%d;%dM\x1b[<0;%d;%dm", b.col0, b.row, b.col0, b.row))
 			return
 		}
 	}
 	t.Fatalf("no button for section %d", sec)
 }
+
+// clickAction clicks the first button for act and runs what it queued.
+func (d *dashboard) clickAction(t *testing.T, act action) {
+	t.Helper()
+	d.screen()
+	d.mu.Lock()
+	i := slices.IndexFunc(d.buttons, func(b button) bool { return b.act == act })
+	if i >= 0 {
+		b := d.buttons[i]
+		d.input(fmt.Appendf(nil, "\x1b[<0;%d;%dM\x1b[<0;%d;%dm", b.col0, b.row, b.col0, b.row))
+	}
+	todo := d.todo
+	d.todo = nil
+	d.mu.Unlock()
+	if i < 0 {
+		t.Fatalf("no button for action %d", act)
+	}
+	for _, f := range todo {
+		f()
+	}
+}
+
+type fakeActions struct{ approved, denied []string }
+
+func (f *fakeActions) approve(id string) { f.approved = append(f.approved, id) }
+func (f *fakeActions) deny(id string)    { f.denied = append(f.denied, id) }
 
 func (d *dashboard) keys(s string) []byte {
 	d.mu.Lock()
@@ -548,5 +574,63 @@ func TestDashboardStopDoesntHangOnStuckTerminal(t *testing.T) {
 	case <-stopped:
 	case <-time.After(2 * time.Second):
 		t.Fatal("stop hung")
+	}
+}
+
+func TestDashboardApproveDeny(t *testing.T) {
+	defer func(old time.Duration) { armDelay = old }(armDelay)
+	armDelay = time.Hour
+	d := testDashboard(100, 30)
+	f := &fakeActions{}
+	d.act = f
+	p := testPending("aaaa1111", "make", "test")
+	p.waiting = true
+	d.request(p)
+	rows := d.screen()
+	if rowOf(rows, "PENDING  aaaa1111") != rowOf(rows, "agent waiting for approval") {
+		t.Errorf("head doesn't say the agent waits:\n%s", strings.Join(rows, "\n"))
+	}
+	if rowOf(rows, "command: make test") > rowOf(rows, "code for aaaa1111: 4821   [ approve ]   [ deny ]") {
+		t.Errorf("want the buttons with the code, after the command:\n%s", strings.Join(rows, "\n"))
+	}
+	if e := d.active[0]; d.wake.IsZero() || !d.wake.Equal(e.armed) {
+		t.Errorf("no redraw scheduled for when the buttons arm")
+	}
+
+	// Buttons that just appeared don't take clicks.
+	d.clickAction(t, actApprove)
+	d.clickAction(t, actDeny)
+	if len(f.approved)+len(f.denied) > 0 {
+		t.Fatalf("click before arming went through: %+v", f)
+	}
+
+	d.active[0].armed = time.Now().Add(-time.Second)
+	d.clickAction(t, actApprove)
+	d.clickAction(t, actDeny)
+	if !slices.Equal(f.approved, []string{"aaaa1111"}) || !slices.Equal(f.denied, []string{"aaaa1111"}) {
+		t.Fatalf("got %+v, want aaaa1111 approved and denied", f)
+	}
+
+	// Once the agent stops waiting, Approve goes and Deny moves, so it re-arms.
+	d.detached("aaaa1111")
+	rows = d.screen()
+	if rowOf(rows, "[ approve ]") >= 0 || rowOf(rows, "agent waiting") >= 0 || rowOf(rows, "the agent stopped waiting") < 0 {
+		t.Errorf("want approve gone after detaching:\n%s", strings.Join(rows, "\n"))
+	}
+	d.clickAction(t, actDeny)
+	if len(f.denied) != 1 {
+		t.Errorf("click on a moved button went through")
+	}
+
+	// Buttons that were hidden re-arm when they show again, even in the
+	// same place: the agent could move other entries meanwhile.
+	d.active[0].armed = time.Now().Add(-time.Second)
+	d.screen()
+	d.keys("p")
+	d.screen()
+	d.keys("\x1b")
+	d.clickAction(t, actDeny)
+	if len(f.denied) != 1 {
+		t.Errorf("click on a button that just showed again went through")
 	}
 }

@@ -22,12 +22,15 @@ var (
 	wlCopyPath     = "wl-copy"
 )
 
-const usage = `Agent Elevator: run commands outside the sandbox, approved by the user with a one-time code.
+const usage = `Agent Elevator: run commands outside the sandbox, approved by the user with a
+one-time code or in the Agent Elevator dashboard.
 
 usage:
-  elevator request [--reason TEXT] [--cwd DIR] -- COMMAND [ARGS...]
+  elevator request [--wait] [--reason TEXT] [--cwd DIR] -- COMMAND [ARGS...]
       Submit a command for approval and print its request id. Then ask the user
       for the 4-digit code shown in the Agent Elevator terminal.
+      With --wait, wait for the user to approve it in the Agent Elevator
+      dashboard instead, then run it like exec.
 
   elevator exec ID CODE
       Run an approved command, streaming its output. Exits with the command's
@@ -96,6 +99,7 @@ func runRequest(args []string) error {
 	fs := flag.NewFlagSet("request", flag.ExitOnError)
 	reason := fs.String("reason", "", "why the command is needed (shown to the user)")
 	cwd := fs.String("cwd", "", "working directory outside the sandbox (default: current directory)")
+	wait := fs.Bool("wait", false, "wait for the user to approve in the dashboard, then run the command like exec")
 	fs.Parse(args)
 	argv := fs.Args()
 	if len(argv) == 0 {
@@ -113,6 +117,17 @@ func runRequest(args []string) error {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
+	}
+
+	if *wait {
+		code, err := client.RequestWait(argv, dir, *reason, func(id string) {
+			fmt.Fprintf(os.Stderr, "Request %s submitted, waiting for the user to approve it.\nIf this gets interrupted, ask the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
+		}, os.Stdout, os.Stderr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "elevator:", err)
+			os.Exit(125)
+		}
+		os.Exit(code)
 	}
 
 	id, err := client.Request(argv, dir, *reason)

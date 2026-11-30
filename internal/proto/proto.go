@@ -30,6 +30,10 @@ type Request struct {
 	Reason string   `json:"reason,omitempty"`
 	ID     string   `json:"id,omitempty"`
 	Code   string   `json:"code,omitempty"`
+	// Wait keeps an OpRequest connection open after the RequestResponse until
+	// the user approves the request in the dashboard. Then it streams like an
+	// OpExec; if the request is dropped instead, a FrameError says why.
+	Wait bool `json:"wait,omitempty"`
 }
 
 // RequestResponse answers an OpRequest or OpCancel.

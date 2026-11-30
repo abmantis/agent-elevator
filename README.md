@@ -1,11 +1,13 @@
 # Agent Elevator
 
-Lets sandboxed agents run commands outside their sandbox, as your user (not root), once you approve each command by handing the agent a one-time code.
+Lets sandboxed agents run commands outside their sandbox, as your user (not root), once you approve each command by handing the agent a one-time code, or by clicking Approve in the daemon's dashboard.
 
 1. The agent runs `elevator request -- some command`.
 2. The daemon, in a terminal the agent can't see, shows the command, where it came from, warnings, and a 4-digit code. A desktop notification tells you a request is waiting.
 3. If you want the command to run, you give the agent the code.
 4. The agent runs `elevator exec <id> <code>`. The daemon runs the command it stored at request time and streams the output back.
+
+With `elevator request --wait`, the agent waits instead, and you click **Approve** in the dashboard: the daemon runs the command and streams the output back to the waiting request. No code to copy. If the wait is interrupted (e.g. the agent's tool call times out), the request stays pending and the code still works.
 
 ## Install
 
@@ -29,7 +31,7 @@ elevator daemon [--no-notify] [--notify-code]
 
 The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVATOR_SOCKET`, on both sides).
 
-In a terminal, the daemon shows a dashboard: **Active** (pending requests, each with its code after the command, and running commands) on top, **Past** below. Click a section's `[ expand ]` button (or press `a` / `p`) to make it fill the window, and `[ collapse ]` (or `Esc`) to go back. Scroll with the mouse wheel, arrows or PgUp/PgDn, jump to the next or previous request with `n` / `N` and to the top or end with `g` / `G`; `Tab` switches the section the keys act on. Hold Shift to select text. On exit it prints the past requests. Without a terminal (e.g. output redirected), it prints a log instead.
+In a terminal, the daemon shows a dashboard: **Active** (pending requests, each with its code after the command, and running commands) on top, **Past** below. Next to the code, `[ deny ]` drops the request, and `[ approve ]`, shown while the agent waits (`request --wait`), runs it. Click a section's `[ expand ]` button (or press `a` / `p`) to make it fill the window, and `[ collapse ]` (or `Esc`) to go back. Scroll with the mouse wheel, arrows or PgUp/PgDn, jump to the next or previous request with `n` / `N` and to the top or end with `g` / `G`; `Tab` switches the section the keys act on. Hold Shift to select text. On exit it prints the past requests. Without a terminal (e.g. output redirected), it prints a log instead.
 
 Each request also sends a desktop notification with a **Copy code** button that puts the code on the Wayland clipboard, ready to paste into the agent's chat.
 
@@ -42,15 +44,17 @@ Include [examples/agent-elevator.inc](examples/agent-elevator.inc) in the agent'
 Add something like this to the agent's instructions:
 
 ```markdown
-To run a command outside the sandbox, use `elevator request --reason "<why>" -- <command> [args...]`.
-Then ask the user for the 4-digit code and run `elevator exec <id> <code>`.
+To run a command outside the sandbox, use `elevator request --wait --reason "<why>" -- <command> [args...]`.
+It waits for the user to approve it, then runs it and prints its output.
+If it gets interrupted, ask the user for the 4-digit code and run `elevator exec <id> <code>`.
 If you no longer need a pending request, run `elevator cancel <id>`.
 The command runs without a shell; wrap it in `sh -c '...'` only if you need shell features.
 ```
 
 ## Security model
 
-- The code is the approval. It's bound to one request, single use, expires after 15 minutes, and the request is revoked after 3 wrong codes. After 5 wrong codes in total, exec is disabled until the daemon restarts.
+- The code is the approval. It's bound to one request, single use, expires after 15 minutes, and the request is revoked after 3 wrong codes. After 5 wrong codes in total, exec is disabled until the daemon restarts (Approve in the dashboard still works).
+- Clicking Approve in the dashboard is the approval too, for a request whose agent is waiting on it. It's only in the dashboard, not in notifications. Approve and Deny only take clicks once they've stayed in place for a second, so a request timed to appear (or move) under your cursor doesn't get a click meant for something else. Without a dashboard (no terminal), `request --wait` is refused.
 - The command that runs is the one stored at request time; exec only sends the id and code.
 - Commands run without a shell, with the daemon's environment (nothing from the agent), stdin from `/dev/null`, in their own session and process group, without a controlling terminal (so prompts that open `/dev/tty` fail instead of reaching the daemon's terminal). There is no time limit; the group is killed if the client disconnects or stops reading output for a minute.
 - Only connections from your own uid are accepted. The socket is `0600` in a `0700` directory.

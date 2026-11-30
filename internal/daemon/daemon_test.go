@@ -58,6 +58,25 @@ func startServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer) {
 // server down, like SIGTERM does.
 func startStoppableServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer, func()) {
 	t.Helper()
+	return startServerWith(t, mod, nil)
+}
+
+// approvingView is the log view, but lets requests wait for approval like the
+// dashboard does. Tests approve with Server.approve.
+type approvingView struct{ view }
+
+func (approvingView) canApprove() bool { return true }
+
+func startApprovingServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer) {
+	t.Helper()
+	s, out, _ := startServerWith(t, mod, func(s *Server) { s.ui = approvingView{s.ui} })
+	return s, out
+}
+
+// startServerWith is startStoppableServer that calls setup on the server
+// before it starts serving.
+func startServerWith(t *testing.T, mod func(*Config), setup func(*Server)) (*Server, *syncBuffer, func()) {
+	t.Helper()
 	sock := filepath.Join(shortTempDir(t), "run", "sock")
 	t.Setenv("AGENT_ELEVATOR_SOCKET", sock)
 
@@ -75,6 +94,9 @@ func startStoppableServer(t *testing.T, mod func(*Config)) (*Server, *syncBuffer
 		t.Fatal(err)
 	}
 	s := New(cfg)
+	if setup != nil {
+		setup(s)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { s.Serve(ctx, ln); close(done) }()
@@ -513,5 +535,123 @@ func TestMalformedIDRefused(t *testing.T) {
 	waitFor(t, out, "-: exec refused: malformed request id")
 	if strings.Contains(out.String(), "aaaa") || strings.Contains(out.String(), "exited with 0") {
 		t.Errorf("malformed id echoed:\n%s", out.String())
+	}
+}
+
+func TestRequestWaitApprove(t *testing.T) {
+	s, out := startApprovingServer(t, nil)
+	var stdout, stderr bytes.Buffer
+	var id string
+	exit, err := client.RequestWait([]string{"sh", "-c", "echo out; echo err >&2; exit 3"}, "/", "testing", func(i string) {
+		id = i
+		s.approve(id)
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit != 3 || stdout.String() != "out\n" || stderr.String() != "err\n" {
+		t.Errorf("got exit %d, stdout %q, stderr %q", exit, stdout.String(), stderr.String())
+	}
+	waitFor(t, out, id+": approved, running")
+}
+
+func TestRequestWaitDropped(t *testing.T) {
+	s, out := startApprovingServer(t, func(c *Config) { c.CodeTTL = 200 * time.Millisecond })
+	var id string
+	_, err := client.RequestWait([]string{"true"}, "/", "", func(i string) {
+		id = i
+		s.deny(id)
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || err.Error() != "request denied by the user" {
+		t.Errorf("deny: got %v", err)
+	}
+	waitFor(t, out, id+": denied")
+
+	_, err = client.RequestWait([]string{"true"}, "/", "", func(id string) { client.Cancel(id) }, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || err.Error() != "request cancelled" {
+		t.Errorf("cancel: got %v", err)
+	}
+
+	var stdout bytes.Buffer
+	_, err = client.RequestWait([]string{"echo", "hi"}, "/", "", func(id string) {
+		client.Exec(id, s.codeFor(t, id), &stdout, &bytes.Buffer{})
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || err.Error() != "request run with its code by elevator exec" || stdout.String() != "hi\n" {
+		t.Errorf("run with code: got %v, exec stdout %q", err, stdout.String())
+	}
+
+	_, err = client.RequestWait([]string{"true"}, "/", "", func(string) {}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || err.Error() != "request expired" {
+		t.Errorf("expiry: got %v", err)
+	}
+}
+
+func TestRequestWaitShutdown(t *testing.T) {
+	_, _, stop := startServerWith(t, nil, func(s *Server) { s.ui = approvingView{s.ui} })
+	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { stop() }, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || err.Error() != "daemon shutting down" {
+		t.Errorf("got %v, want daemon shutting down", err)
+	}
+}
+
+// quietDashboard is the dashboard without the terminal.
+type quietDashboard struct{ *dashboard }
+
+func (quietDashboard) start(string) {}
+func (quietDashboard) stop()        {}
+
+// A click on Approve runs the request on the waiting client's connection.
+func TestDashboardApprovesWaitingRequest(t *testing.T) {
+	defer func(old time.Duration) { armDelay = old }(armDelay)
+	armDelay = 0
+	d := testDashboard(100, 30)
+	startServerWith(t, nil, func(s *Server) {
+		d.act = s
+		s.ui = quietDashboard{d}
+	})
+	var stdout bytes.Buffer
+	exit, err := client.RequestWait([]string{"echo", "hi"}, "/", "", func(string) { d.clickAction(t, actApprove) }, &stdout, &bytes.Buffer{})
+	if err != nil || exit != 0 || stdout.String() != "hi\n" {
+		t.Fatalf("got exit %d, err %v, stdout %q", exit, err, stdout.String())
+	}
+	if rows := d.screen(); rowOf(rows, "✔ exited with 0") < 0 {
+		t.Errorf("Past missing the run:\n%s", strings.Join(rows, "\n"))
+	}
+}
+
+// A client that stops waiting (e.g. its tool call timed out) leaves the
+// request pending: approving no longer works, the code does.
+func TestRequestWaitClientLeaves(t *testing.T) {
+	s, out := startApprovingServer(t, nil)
+	conn, err := net.Dial("unix", proto.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	json.NewEncoder(conn).Encode(proto.Request{Op: proto.OpRequest, Argv: []string{"echo", "hi"}, Cwd: "/", Wait: true})
+	var resp proto.RequestResponse
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil || !resp.OK {
+		t.Fatalf("request: %v %+v", err, resp)
+	}
+	conn.Close()
+	waitFor(t, out, resp.ID+": the agent stopped waiting")
+
+	s.approve(resp.ID)
+	waitFor(t, out, resp.ID+": approve ignored")
+	var stdout bytes.Buffer
+	if exit, err := client.Exec(resp.ID, s.codeFor(t, resp.ID), &stdout, &bytes.Buffer{}); err != nil || exit != 0 || stdout.String() != "hi\n" {
+		t.Errorf("exec with code: exit %d, err %v, stdout %q", exit, err, stdout.String())
+	}
+}
+
+func TestRequestWaitNeedsDashboard(t *testing.T) {
+	s, _ := startServer(t, nil)
+	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { t.Error("request accepted") }, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "no dashboard") {
+		t.Errorf("got %v, want no dashboard", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.reqs) != 0 {
+		t.Errorf("refused request left pending")
 	}
 }

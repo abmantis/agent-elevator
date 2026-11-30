@@ -57,9 +57,19 @@ const (
 )
 
 const (
-	sgrDim    = "2"
-	sgrButton = "7"
+	sgrDim     = "2"
+	sgrButton  = "7"
+	sgrApprove = "1;7;32"
+	sgrDeny    = "1;7;31"
 )
+
+// armDelay is how long a request's buttons must stay in place before they
+// take clicks, so the agent can't time a request, or move one, to put a
+// button under the user's cursor as they click.
+var armDelay = time.Second
+
+// contentCol is the 1-based screen column where a section's text starts.
+const contentCol = 3
 
 type note struct {
 	at  time.Time
@@ -85,6 +95,12 @@ type entry struct {
 	// commandCut is how many bytes of a past request's command were dropped.
 	commandCut int
 	notes      []note
+	// waiting is set while the agent waits for the user to approve.
+	waiting bool
+	// btnAt is where the buttons were last drawn (row, column); armed is when
+	// they take clicks.
+	btnAt [2]int
+	armed time.Time
 	// notice marks a daemon message that isn't about a known request; alert
 	// marks a daemon-wide problem. repeat counts identical notices in a row.
 	notice bool
@@ -103,10 +119,21 @@ func (e *entry) addNote(msg string) {
 	e.linesW = 0
 }
 
+type action int
+
+const (
+	actToggle  action = iota // expand or collapse sec
+	actApprove               // approve request id
+	actDeny                  // deny request id
+)
+
 // button is a clickable region of the last frame.
 type button struct {
 	row, col0, col1 int // 1-based row, columns [col0, col1)
+	act             action
 	sec             section
+	id              string
+	armed           time.Time
 }
 
 // dashboard is the full-screen view: active requests (pending and running)
@@ -114,6 +141,7 @@ type button struct {
 type dashboard struct {
 	out, in *os.File
 	color   bool
+	act     actions
 
 	mu       sync.Mutex
 	socket   string
@@ -133,6 +161,11 @@ type dashboard struct {
 	areas     [2][2]int // 1-based first and last row of each section, zero if hidden
 	heads     [2][]int  // line of each entry's first line, per section
 	maxScroll [2]int
+	// wake is when the last frame changes by itself (a button arms), if ever.
+	wake time.Time
+	// todo holds the actions of pressed buttons, to run without d.mu: they
+	// call into the server, which calls back into the view.
+	todo []func()
 	// prev holds the rows last written, so unchanged rows aren't rewritten
 	// (which would clear a text selection in them).
 	prev  []string
@@ -288,11 +321,18 @@ func (d *dashboard) loop() {
 	defer signal.Stop(winch)
 	for {
 		d.draw()
+		var wake <-chan time.Time
+		d.mu.Lock()
+		if !d.wake.IsZero() {
+			wake = time.After(time.Until(d.wake))
+		}
+		d.mu.Unlock()
 		select {
 		case <-d.quit:
 			return
 		case <-d.redraw:
 		case <-winch:
+		case <-wake:
 		}
 	}
 }
@@ -323,6 +363,7 @@ func (d *dashboard) request(p *pending) {
 		code:    p.code,
 		created: p.created,
 		expires: p.expires,
+		waiting: p.waiting,
 	}
 	for _, w := range p.warnings {
 		e.warnings = append(e.warnings, sanitize(w))
@@ -342,6 +383,19 @@ func shortReason(reason string) string {
 		s += "…"
 	}
 	return strings.Clone(s)
+}
+
+func (d *dashboard) canApprove() bool { return true }
+
+func (d *dashboard) detached(id string) {
+	d.mu.Lock()
+	if i := d.activeIndex(id); i >= 0 {
+		e := d.active[i]
+		e.waiting = false
+		e.addNote("the agent stopped waiting for approval, the code still works")
+	}
+	d.mu.Unlock()
+	d.changed()
 }
 
 func (d *dashboard) running(id string) {
@@ -480,11 +534,13 @@ type seg struct{ text, sgr string }
 type row struct{ left, right []seg }
 
 // block is one entry's lines in a section: an optional blank line, an
-// optional head that changes every frame, and the cached body.
+// optional head that changes every frame, the cached body, and for a pending
+// request its code line, which box lays out with the buttons.
 type block struct {
 	gap  bool
 	head []seg
 	body [][]seg
+	code *entry
 }
 
 func (b block) len() int {
@@ -493,6 +549,9 @@ func (b block) len() int {
 		n++
 	}
 	if b.head != nil {
+		n++
+	}
+	if b.code != nil {
 		n++
 	}
 	return n
@@ -510,6 +569,9 @@ func (b block) line(i int) []seg {
 			return b.head
 		}
 		i--
+	}
+	if i == len(b.body) {
+		return nil // the code line
 	}
 	return b.body[i]
 }
@@ -606,11 +668,14 @@ func segsLen(segs []seg) int {
 }
 
 // frame lays out the screen. d.mu must be held.
-// Nothing on screen changes with time alone: rewriting a row would clear a
-// text selection in some terminals, so the code must stay put to be copied.
+// Nothing on screen changes with time alone, except buttons arming within
+// armDelay of appearing or moving: rewriting a row would clear a text
+// selection in some terminals, so the code must stay put to be copied.
 func (d *dashboard) frame() []row {
 	d.buttons = d.buttons[:0]
+	d.wake = time.Time{}
 	d.areas = [2][2]int{}
+	defer d.disarmHidden()
 	if d.width < minWidth || d.height < minHeight {
 		rows := []row{
 			{left: clipSegs([]seg{{"Terminal too small for Agent Elevator.", "1"}}, d.width)},
@@ -684,7 +749,7 @@ func (d *dashboard) box(sec section, top, h int) []row {
 		right: right,
 	}}
 	col0 := d.width - segsLen(right) + 1
-	d.buttons = append(d.buttons, button{top + 1, col0, col0 + len(label), sec})
+	d.buttons = append(d.buttons, button{row: top + 1, col0: col0, col1: col0 + len(label), act: actToggle, sec: sec})
 	d.areas[sec] = [2]int{top + 1, top + h}
 	if h == 1 {
 		return rows
@@ -725,7 +790,11 @@ func (d *dashboard) box(sec section, top, h int) []row {
 	for range inner {
 		r := row{left: []seg{{"│ ", border}}, right: []seg{{" │", border}}}
 		if bi < len(blocks) {
-			r.left = append(r.left, clipSegs(blocks[bi].line(li), cw)...)
+			if b := blocks[bi]; b.code != nil && li == b.len()-1 {
+				r.left = append(r.left, d.codeLine(b.code, cw, top+1+len(rows))...)
+			} else {
+				r.left = append(r.left, clipSegs(b.line(li), cw)...)
+			}
 			if li++; li >= blocks[bi].len() {
 				bi, li = bi+1, 0
 			}
@@ -754,23 +823,92 @@ func (d *dashboard) activeBlocks(w int) []block {
 	blocks := make([]block, len(d.active))
 	for i, e := range d.active {
 		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.body(w, false, false)}
+		if e.started.IsZero() {
+			blocks[i].code = e
+		}
 	}
 	return blocks
+}
+
+// disarmHidden forgets where the buttons of requests without any in this
+// frame were, so they re-arm when they show again, even in the same place.
+// d.mu must be held.
+func (d *dashboard) disarmHidden() {
+	for _, e := range d.active {
+		if !slices.ContainsFunc(d.buttons, func(b button) bool { return b.id == e.id }) {
+			e.btnAt = [2]int{}
+		}
+	}
+}
+
+// codeLine shows a pending request's code and buttons, on screen row y: Deny,
+// and Approve while the agent waits for it. The buttons take clicks once they
+// have stayed in place for armDelay; until then they're dim. d.mu must be held.
+func (d *dashboard) codeLine(e *entry, w, y int) []seg {
+	type btn struct {
+		i     int
+		act   action
+		label string
+		sgr   string
+	}
+	segs := []seg{{"code for " + e.id + ": ", "1"}, {e.code, "1;32"}}
+	var btns []btn
+	add := func(act action, label, sgr string) {
+		segs = append(segs, seg{"   ", ""})
+		btns = append(btns, btn{len(segs), act, label, sgr})
+		segs = append(segs, seg{label, sgrDim})
+	}
+	if e.waiting {
+		add(actApprove, "[ approve ]", sgrApprove)
+	}
+	add(actDeny, "[ deny ]", sgrDeny)
+	segs = append(segs, seg{"   only share the code if you want to run this command", sgrDim})
+	segs = clipSegs(segs, w)
+	for i, b := range btns {
+		if b.i >= len(segs) || segs[b.i].text != b.label {
+			btns = btns[:i] // cut off
+			break
+		}
+	}
+	if len(btns) == 0 {
+		return segs
+	}
+
+	now := time.Now()
+	if at := [2]int{y, contentCol + segsLen(segs[:btns[0].i])}; at != e.btnAt {
+		e.btnAt, e.armed = at, now.Add(armDelay)
+	}
+	armed := !now.Before(e.armed)
+	if !armed && (d.wake.IsZero() || e.armed.Before(d.wake)) {
+		d.wake = e.armed
+	}
+	for _, b := range btns {
+		if armed {
+			segs[b.i].sgr = b.sgr
+		}
+		col0 := contentCol + segsLen(segs[:b.i])
+		d.buttons = append(d.buttons, button{row: y, col0: col0, col1: col0 + len(b.label), act: b.act, id: e.id, armed: e.armed})
+	}
+	return segs
 }
 
 func (e *entry) activeHead(w int) []seg {
 	at := seg{e.created.Format("15:04:05") + "  ", sgrDim}
 	if e.started.IsZero() {
-		return clipSegs([]seg{at, {"PENDING", "1;33"}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}, w)
+		segs := []seg{at, {"PENDING", "1;33"}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}
+		if e.waiting {
+			segs = append(segs, seg{"   agent waiting for approval", "36"})
+		}
+		return clipSegs(segs, w)
 	}
 	return clipSegs([]seg{at, {"RUNNING", "1;36"}, {"  " + e.id, "1"}}, w)
 }
 
 // body shows every field in full, wrapped: the user approves what they see
-// in Active. A pending request ends with the code, after everything it
-// approves; a running one has its start time there instead, so entries keep
-// their height and don't move. A past request has neither, and with clip its
-// command is cut to pastLines lines.
+// in Active. A pending request's block ends with its code line (see
+// codeLine), after everything it approves; a running one has its start time
+// there instead, so entries keep their height and don't move. A past request
+// has neither, and with clip its command is cut to pastLines lines.
 func (e *entry) body(w int, past, clip bool) [][]seg {
 	key := w
 	if past && !clip {
@@ -824,14 +962,7 @@ func (e *entry) body(w int, past, clip bool) [][]seg {
 	for _, n := range e.notes {
 		field("note:", sgrDim, wrap(n.at.Format("15:04:05")+" "+n.msg, vw, true), "")
 	}
-	switch {
-	case past:
-	case e.started.IsZero():
-		lines = append(lines, clipSegs([]seg{
-			{"code for " + e.id + ": ", "1"}, {e.code, "1;32"},
-			{"   only share it if you want to run this command", sgrDim},
-		}, w))
-	default:
+	if !past && !e.started.IsZero() {
 		field("started:", sgrDim, []string{e.started.Format("15:04:05")}, "")
 	}
 	e.lines, e.linesW = lines, key
@@ -927,7 +1058,12 @@ func (d *dashboard) readInput() {
 		}
 		d.mu.Lock()
 		rest = slices.Clone(d.input(append(rest, buf[:n]...)))
+		todo := d.todo
+		d.todo = nil
 		d.mu.Unlock()
+		for _, f := range todo {
+			f()
+		}
 		d.changed()
 	}
 }
@@ -1066,7 +1202,7 @@ func (d *dashboard) mouse(params string, press bool) {
 	case 0: // left click
 		for _, b := range d.buttons {
 			if y == b.row && x >= b.col0 && x < b.col1 {
-				d.toggle(b.sec)
+				d.press(b)
 				return
 			}
 		}
@@ -1078,5 +1214,22 @@ func (d *dashboard) mouse(params string, press bool) {
 			d.scroll[sec] = max(d.scroll[sec]+(btn&1*2-1)*3, 0)
 			d.scrolled()
 		}
+	}
+}
+
+// press handles a click on b. d.mu must be held.
+func (d *dashboard) press(b button) {
+	if b.act == actToggle {
+		d.toggle(b.sec)
+		return
+	}
+	if d.act == nil || time.Now().Before(b.armed) {
+		return
+	}
+	act, id := d.act, b.id
+	if b.act == actApprove {
+		d.todo = append(d.todo, func() { act.approve(id) })
+	} else {
+		d.todo = append(d.todo, func() { act.deny(id) })
 	}
 }

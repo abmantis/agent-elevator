@@ -43,11 +43,23 @@ type view interface {
 	event(id, format string, args ...any)
 	// alert reports a daemon-wide problem.
 	alert(format string, args ...any)
+	// canApprove reports whether the user can approve requests here, without
+	// the code. Only then may a request wait for approval.
+	canApprove() bool
+	// detached notes that the client waiting for a request's approval left.
+	detached(id string)
+}
+
+// actions are what the user can do to a pending request from the view.
+type actions interface {
+	approve(id string)
+	deny(id string)
 }
 
 // newView returns the dashboard when w is the foreground terminal, else a log.
-func newView(w io.Writer) view {
+func newView(w io.Writer, act actions) view {
 	if d := newDashboard(w); d != nil {
+		d.act = act
 		return d
 	}
 	return newLogView(w)
@@ -90,6 +102,12 @@ func (u *logView) start(path string) {
 func (u *logView) stop() {}
 
 func (u *logView) running(id string) { u.event(id, "approved, running") }
+
+func (u *logView) canApprove() bool { return false }
+
+func (u *logView) detached(id string) {
+	u.event(id, "the agent stopped waiting for approval, the code still works")
+}
 
 func (u *logView) finished(id string, _ outcome, format string, args ...any) {
 	u.event(id, format, args...)

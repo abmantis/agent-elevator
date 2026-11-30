@@ -21,22 +21,76 @@ var (
 )
 
 func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.Request) {
-	enc := &frameEncoder{conn: conn, enc: json.NewEncoder(conn)}
-
 	p, err := s.redeem(req.ID, req.Code)
 	if err != nil {
-		enc.send(proto.Frame{T: proto.FrameError, Error: err.Error()})
+		json.NewEncoder(conn).Encode(proto.Frame{T: proto.FrameError, Error: err.Error()})
 		return
 	}
+	s.run(ctx, conn, p, watchClient(conn))
+}
+
+// await waits, on the connection of a `request --wait` client, for the user to
+// approve the request in the dashboard, then runs it there. If the client goes
+// away first, the request stays pending: its code still works.
+func (s *Server) await(ctx context.Context, conn net.Conn, p *pending) {
+	gone := watchClient(conn)
+	select {
+	case <-p.ctx.Done():
+	case <-gone:
+		s.mu.Lock()
+		still := s.reqs[p.id] == p
+		if still {
+			p.waiting = false
+		}
+		s.mu.Unlock()
+		if still {
+			s.ui.detached(p.id)
+			return
+		}
+	}
+
+	s.mu.Lock()
+	why := p.why
+	s.mu.Unlock()
+	switch why {
+	case whyApproved:
+		select {
+		case <-gone:
+			s.ui.finished(p.id, outcomeDropped, "approved, but the agent stopped waiting before it ran")
+		default:
+			s.run(ctx, conn, p, gone)
+		}
+	case "":
+		json.NewEncoder(conn).Encode(proto.Frame{T: proto.FrameError, Error: "daemon shutting down"})
+	default:
+		json.NewEncoder(conn).Encode(proto.Frame{T: proto.FrameError, Error: "request " + why})
+	}
+}
+
+// watchClient returns a channel closed once the client goes away. Clients send
+// nothing after their request, so EOF means it disconnected.
+func watchClient(conn net.Conn) <-chan struct{} {
+	gone := make(chan struct{})
+	go func() {
+		io.Copy(io.Discard, conn)
+		close(gone)
+	}()
+	return gone
+}
+
+// run runs an approved request's command, streaming its output to conn.
+func (s *Server) run(ctx context.Context, conn net.Conn, p *pending, gone <-chan struct{}) {
+	enc := &frameEncoder{conn: conn, enc: json.NewEncoder(conn)}
 	s.ui.running(p.id)
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-
-	// The client sends nothing after the exec request, so EOF means it went away.
 	go func() {
-		io.Copy(io.Discard, conn)
-		cancel(errClientGone)
+		select {
+		case <-gone:
+			cancel(errClientGone)
+		case <-ctx.Done():
+		}
 	}()
 
 	cmd := exec.CommandContext(ctx, p.argv[0], p.argv[1:]...)

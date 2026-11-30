@@ -65,7 +65,9 @@ type Server struct {
 }
 
 func New(cfg Config) *Server {
-	return &Server{cfg: cfg, uid: os.Getuid(), ui: newView(cfg.Out), reqs: map[string]*pending{}}
+	s := &Server{cfg: cfg, uid: os.Getuid(), reqs: map[string]*pending{}}
+	s.ui = newView(cfg.Out, s)
+	return s
 }
 
 // ListenAndServe listens on cfg.SocketPath and serves until ctx is done.
@@ -212,12 +214,20 @@ func (s *Server) handleRequest(ctx context.Context, conn net.Conn, req proto.Req
 		return
 	}
 
+	if req.Wait && !s.ui.canApprove() {
+		replyError(conn, "the daemon has no dashboard to approve requests in; request without --wait and ask the user for the code")
+		return
+	}
+
 	p := s.add(ctx, req, pr)
 	s.ui.request(p)
 	if s.cfg.Notify {
 		s.wg.Go(func() { s.notify(p) })
 	}
 	json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id})
+	if req.Wait {
+		s.await(ctx, conn, p)
+	}
 }
 
 func (s *Server) handleCancel(conn net.Conn, req proto.Request, pr peer) {
