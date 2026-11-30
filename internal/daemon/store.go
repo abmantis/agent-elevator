@@ -27,8 +27,11 @@ type pending struct {
 	expires  time.Time
 	attempts int
 	// waiting is set while a `request --wait` client waits on its connection
-	// for the user to approve. Guarded by s.mu.
-	waiting bool
+	// for the user to approve, approved once they did. Guarded by s.mu.
+	waiting  bool
+	approved bool
+	// approval is closed when the user approves.
+	approval chan struct{}
 	// why says how the request stopped being pending, for a waiting client.
 	// Set by drop, guarded by s.mu.
 	why   string
@@ -50,6 +53,7 @@ func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
 		created:  now,
 		expires:  now.Add(s.cfg.CodeTTL),
 		waiting:  req.Wait,
+		approval: make(chan struct{}),
 	}
 	p.ctx, p.stop = context.WithCancel(ctx)
 
@@ -66,9 +70,6 @@ func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
 	p.timer = time.AfterFunc(s.cfg.CodeTTL, func() { s.expire(id) })
 	return p
 }
-
-// whyApproved is the why of a request the user approved in the dashboard.
-const whyApproved = "approved"
 
 // drop removes p from the pending requests, saying why. s.mu must be held.
 func (s *Server) drop(p *pending, why string) {
@@ -101,18 +102,23 @@ func (s *Server) cancel(id string) bool {
 	return ok
 }
 
-// approve runs a request on the connection of the `request --wait` client
-// waiting for it: the user clicked Approve in the dashboard.
+// approve hands the code to the `request --wait` client waiting for the
+// request: the user clicked Approve in the dashboard. The request stays
+// pending until the agent runs it with exec.
 func (s *Server) approve(id string) {
 	s.mu.Lock()
 	p, ok := s.reqs[id]
+	// A request no longer pending, or approved already, is a second click.
+	ok = ok && !p.approved
 	waiting := ok && p.waiting
 	if waiting {
-		s.drop(p, whyApproved)
+		p.waiting, p.approved = false, true
 	}
 	s.mu.Unlock()
-	// A request no longer pending is ignored quietly: a second click.
-	if ok && !waiting {
+	if waiting {
+		s.ui.approved(id)
+		close(p.approval)
+	} else if ok {
 		s.ui.event(id, "approve ignored: the agent stopped waiting, give it the code instead")
 	}
 }

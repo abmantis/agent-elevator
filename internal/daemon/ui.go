@@ -48,6 +48,9 @@ type view interface {
 	canApprove() bool
 	// detached notes that the client waiting for a request's approval left.
 	detached(id string)
+	// approved marks a request approved in the view, its code sent to the
+	// waiting client.
+	approved(id string)
 }
 
 // actions are what the user can do to a pending request from the view.
@@ -107,6 +110,10 @@ func (u *logView) canApprove() bool { return false }
 
 func (u *logView) detached(id string) {
 	u.event(id, "the agent stopped waiting for approval, the code still works")
+}
+
+func (u *logView) approved(id string) {
+	u.event(id, "approved, waiting for the agent to run it")
 }
 
 func (u *logView) finished(id string, _ outcome, format string, args ...any) {

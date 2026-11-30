@@ -95,8 +95,10 @@ type entry struct {
 	// commandCut is how many bytes of a past request's command were dropped.
 	commandCut int
 	notes      []note
-	// waiting is set while the agent waits for the user to approve.
-	waiting bool
+	// waiting is set while the agent waits for the user to approve, approved
+	// once they did.
+	waiting  bool
+	approved bool
 	// btnAt is where the buttons were last drawn (row, column); armed is when
 	// they take clicks.
 	btnAt [2]int
@@ -393,6 +395,16 @@ func (d *dashboard) detached(id string) {
 		e := d.active[i]
 		e.waiting = false
 		e.addNote("the agent stopped waiting for approval, the code still works")
+	}
+	d.mu.Unlock()
+	d.changed()
+}
+
+func (d *dashboard) approved(id string) {
+	d.mu.Lock()
+	if i := d.activeIndex(id); i >= 0 {
+		e := d.active[i]
+		e.waiting, e.approved = false, true
 	}
 	d.mu.Unlock()
 	d.changed()
@@ -842,7 +854,7 @@ func (d *dashboard) disarmHidden() {
 }
 
 // codeLine shows a pending request's code on screen row y, with Approve and
-// Deny buttons while the agent waits for it, else "(not waited)". The buttons
+// Deny buttons while the agent waits for it, else its state. The buttons
 // take clicks once they have stayed in place for armDelay; until then they're
 // dim. d.mu must be held.
 func (d *dashboard) codeLine(e *entry, w, y int) []seg {
@@ -854,7 +866,11 @@ func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 	}
 	segs := []seg{{"code for " + e.id + ": ", "1"}, {e.code, "1;32"}}
 	if !e.waiting {
-		return clipSegs(append(segs, seg{"   (not waited)", sgrDim}), w)
+		state := "   (not waited)"
+		if e.approved {
+			state = "   (approved, waiting for the agent to run it)"
+		}
+		return clipSegs(append(segs, seg{state, sgrDim}), w)
 	}
 	var btns []btn
 	add := func(act action, label, sgr string) {
@@ -896,7 +912,11 @@ func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 func (e *entry) activeHead(w int) []seg {
 	at := seg{e.created.Format("15:04:05") + "  ", sgrDim}
 	if e.started.IsZero() {
-		segs := []seg{at, {"PENDING", "1;33"}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}
+		state, sgr := "PENDING", "1;33"
+		if e.approved {
+			state, sgr = "APPROVED", "1;32"
+		}
+		segs := []seg{at, {state, sgr}, {"  " + e.id, "1"}, {"   expires " + e.expires.Format("15:04:05"), sgrDim}}
 		if e.waiting {
 			segs = append(segs, seg{"   agent waiting for approval", "36"})
 		}

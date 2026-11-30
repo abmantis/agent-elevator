@@ -9,7 +9,7 @@ Lets sandboxed agents (firejail) run commands outside their sandbox, as the same
 3. User gives the code to the agent via chat.
 4. Agent: `elevator exec <id> <code>` → daemon runs the stored command, streams stdout/stderr live, client exits with the command's exit code.
 
-Or, with `elevator request --wait`, steps 3–4 become: the client keeps the connection open, the user clicks Approve in the dashboard, and the daemon runs the command on that connection like exec. If the client goes away first, the request stays pending and the code still works.
+Or, with `elevator request --wait`, step 3 becomes: the client keeps the connection open, the user clicks Approve in the dashboard, and the daemon sends the code on that connection. The agent then runs exec as usual. If the client goes away first, the request stays pending and the code still works.
 
 The agent can drop a pending request with `elevator cancel <id>`. No code needed: cancelling only reduces what runs, and doesn't count as a wrong code.
 
@@ -28,7 +28,7 @@ Newline-delimited JSON over `SOCK_STREAM`, one connection per command.
 
 Requests:
 - `{"op":"request","argv":[...],"cwd":"...","reason":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
-  - With `"wait":true`, after the response the connection stays open until the user approves in the dashboard, then streams like exec. If the request is dropped instead (denied, expired, cancelled, revoked, run with its code), `{"t":"error","error":"request <why>"}`. Refused when the daemon has no dashboard.
+  - With `"wait":true`, after the response the connection stays open until the user approves in the dashboard, then `{"ok":true,"id":"...","code":"1234"}`. If the request is dropped instead (denied, expired, cancelled, revoked, run with its code), `{"ok":false,"error":"request <why>"}`. Refused when the daemon has no dashboard.
 - `{"op":"cancel","id":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
 - `{"op":"exec","id":"...","code":"1234"}` → stream of:
   - `{"t":"out","d":"<base64>"}`
@@ -42,13 +42,13 @@ Requests:
 - Only peers with the daemon's uid are accepted.
 - Request validation: non-empty argv; cwd must be absolute and an existing directory on the host.
 - Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 15 min, max 3 wrong attempts → request deleted.
-- Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each. Approve in the dashboard still works: there's nothing to guess.
+- Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each.
 - Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Log view text: "Only share this code if you want to run this command."
 - In a foreground terminal: a full-screen dashboard (stdlib only, alternate screen, SGR mouse) with Active (pending + running) and Past sections, each expandable to the full window. Active fields are wrapped, never truncated. Otherwise a line log.
-- While a `request --wait` client waits on a pending request, it has mouse buttons next to the code: Approve, and Deny (drops the request). Otherwise the code is marked "(not waited)". Buttons take clicks only once they've been in the same place for 1 s (dim until then), so the agent can't time a request or move one under the user's cursor. Button actions run outside the dashboard lock (the server calls back into the view).
+- While a `request --wait` client waits on a pending request, it has mouse buttons next to the code: Approve (sends the code to the waiting client; the request then shows APPROVED until the agent runs exec), and Deny (drops the request). Otherwise the code is marked "(not waited)". Buttons take clicks only once they've been in the same place for 1 s (dim until then), so the agent can't time a request or move one under the user's cursor. Button actions run outside the dashboard lock (the server calls back into the view).
 - All agent-controlled text (argv, cwd, reason, process names, errors) is escaped before display: control chars, bidi/format chars, invalid UTF-8.
 - Notification via `notify-send`: title is the reason; body is the command, then the request id. No code unless `--notify-code`.
-- Notification has a `Copy code` action (`Copy 1234` with `--notify-code`) that runs `wl-copy --sensitive` with the code on stdin. notify-send waits for the click; once the request is no longer pending (run, approved, denied, cancelled, expired, revoked) or the daemon stops, it gets SIGINT, which closes the notification. A late click copies nothing.
+- Notification has a `Copy code` action (`Copy 1234` with `--notify-code`) that runs `wl-copy --sensitive` with the code on stdin. notify-send waits for the click; once the request is no longer pending (run, denied, cancelled, expired, revoked) or the daemon stops, it gets SIGINT, which closes the notification. A late click copies nothing.
 - Never write codes to logs/files.
 
 ## Execution

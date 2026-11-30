@@ -48,26 +48,34 @@ func Request(argv []string, cwd, reason string) (string, error) {
 }
 
 // RequestWait submits argv for approval, calls submitted with the request id,
-// and waits for the user to approve it in the daemon's dashboard. Then it runs
-// like Exec. If the request is dropped instead (denied, expired, cancelled),
-// the error says why.
-func RequestWait(argv []string, cwd, reason string, submitted func(id string), stdout, stderr io.Writer) (int, error) {
+// and waits for the user to approve it in the daemon's dashboard. It returns
+// the code to run it with Exec. If the request is dropped instead (denied,
+// expired, cancelled), the error says why.
+func RequestWait(argv []string, cwd, reason string, submitted func(id string)) (string, error) {
 	conn, err := dial(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, Wait: true})
 	if err != nil {
-		return 0, err
+		return "", err
 	}
 	defer conn.Close()
 
 	dec := json.NewDecoder(conn)
 	var resp proto.RequestResponse
 	if err := dec.Decode(&resp); err != nil {
-		return 0, fmt.Errorf("reading response: %w", err)
+		return "", fmt.Errorf("reading response: %w", err)
 	}
 	if !resp.OK {
-		return 0, errors.New(resp.Error)
+		return "", errors.New(resp.Error)
 	}
 	submitted(resp.ID)
-	return stream(dec, stdout, stderr)
+
+	resp = proto.RequestResponse{}
+	if err := dec.Decode(&resp); err != nil {
+		return "", fmt.Errorf("connection to the daemon lost: %w", err)
+	}
+	if !resp.OK {
+		return "", errors.New(resp.Error)
+	}
+	return resp.Code, nil
 }
 
 // Cancel drops a pending request.
@@ -87,12 +95,8 @@ func Exec(id, code string, stdout, stderr io.Writer) (int, error) {
 		return 0, err
 	}
 	defer conn.Close()
-	return stream(json.NewDecoder(conn), stdout, stderr)
-}
 
-// stream copies a command's output frames to stdout and stderr and returns its
-// exit code.
-func stream(dec *json.Decoder, stdout, stderr io.Writer) (int, error) {
+	dec := json.NewDecoder(conn)
 	for {
 		var f proto.Frame
 		if err := dec.Decode(&f); err != nil {

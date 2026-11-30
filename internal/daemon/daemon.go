@@ -226,7 +226,7 @@ func (s *Server) handleRequest(ctx context.Context, conn net.Conn, req proto.Req
 	}
 	json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id})
 	if req.Wait {
-		s.await(ctx, conn, p, watchClient(conn))
+		s.await(conn, p, watchClient(conn))
 	}
 }
 

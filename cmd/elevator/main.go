@@ -30,7 +30,7 @@ usage:
       Submit a command for approval and print its request id. Then ask the user
       for the 4-digit code shown in the Agent Elevator terminal.
       With --wait, wait for the user to approve it in the Agent Elevator
-      dashboard instead, then run it like exec.
+      dashboard instead, then print the exec command, with the code, to run it.
 
   elevator exec ID CODE
       Run an approved command, streaming its output. Exits with the command's
@@ -99,7 +99,7 @@ func runRequest(args []string) error {
 	fs := flag.NewFlagSet("request", flag.ExitOnError)
 	reason := fs.String("reason", "", "why the command is needed (shown to the user)")
 	cwd := fs.String("cwd", "", "working directory outside the sandbox (default: current directory)")
-	wait := fs.Bool("wait", false, "wait for the user to approve in the dashboard, then run the command like exec")
+	wait := fs.Bool("wait", false, "wait for the user to approve in the dashboard, then print the code")
 	fs.Parse(args)
 	argv := fs.Args()
 	if len(argv) == 0 {
@@ -120,14 +120,16 @@ func runRequest(args []string) error {
 	}
 
 	if *wait {
-		code, err := client.RequestWait(argv, dir, *reason, func(id string) {
-			fmt.Fprintf(os.Stderr, "Request %s submitted, waiting for the user to approve it.\nIf this gets interrupted, ask the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
-		}, os.Stdout, os.Stderr)
+		var id string
+		code, err := client.RequestWait(argv, dir, *reason, func(i string) {
+			id = i
+			fmt.Printf("Request %s submitted, waiting for the user to approve it.\nIf this gets interrupted, ask the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
+		})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "elevator:", err)
-			os.Exit(125)
+			return err
 		}
-		os.Exit(code)
+		fmt.Printf("Approved. Run:\n  elevator exec %s %s\n", id, code)
+		return nil
 	}
 
 	id, err := client.Request(argv, dir, *reason)

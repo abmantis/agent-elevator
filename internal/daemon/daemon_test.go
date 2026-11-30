@@ -540,19 +540,28 @@ func TestMalformedIDRefused(t *testing.T) {
 
 func TestRequestWaitApprove(t *testing.T) {
 	s, out := startApprovingServer(t, nil)
-	var stdout, stderr bytes.Buffer
 	var id string
-	exit, err := client.RequestWait([]string{"sh", "-c", "echo out; echo err >&2; exit 3"}, "/", "testing", func(i string) {
+	code, err := client.RequestWait([]string{"sh", "-c", "echo out; exit 3"}, "/", "testing", func(i string) {
 		id = i
 		s.approve(id)
-	}, &stdout, &stderr)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exit != 3 || stdout.String() != "out\n" || stderr.String() != "err\n" {
-		t.Errorf("got exit %d, stdout %q, stderr %q", exit, stdout.String(), stderr.String())
+	if code != s.codeFor(t, id) {
+		t.Errorf("got code %q, want the request's", code)
 	}
-	waitFor(t, out, id+": approved, running")
+	waitFor(t, out, id+": approved, waiting for the agent to run it")
+
+	// Approving again does nothing; the request stays pending for exec.
+	s.approve(id)
+	var stdout bytes.Buffer
+	if exit, err := client.Exec(id, code, &stdout, &bytes.Buffer{}); err != nil || exit != 3 || stdout.String() != "out\n" {
+		t.Errorf("exec: exit %d, err %v, stdout %q", exit, err, stdout.String())
+	}
+	if strings.Contains(out.String(), "approve ignored") {
+		t.Errorf("second approve noted:\n%s", out.String())
+	}
 }
 
 func TestRequestWaitDropped(t *testing.T) {
@@ -561,13 +570,13 @@ func TestRequestWaitDropped(t *testing.T) {
 	_, err := client.RequestWait([]string{"true"}, "/", "", func(i string) {
 		id = i
 		s.deny(id)
-	}, &bytes.Buffer{}, &bytes.Buffer{})
+	})
 	if err == nil || err.Error() != "request denied by the user" {
 		t.Errorf("deny: got %v", err)
 	}
 	waitFor(t, out, id+": denied")
 
-	_, err = client.RequestWait([]string{"true"}, "/", "", func(id string) { client.Cancel(id) }, &bytes.Buffer{}, &bytes.Buffer{})
+	_, err = client.RequestWait([]string{"true"}, "/", "", func(id string) { client.Cancel(id) })
 	if err == nil || err.Error() != "request cancelled" {
 		t.Errorf("cancel: got %v", err)
 	}
@@ -575,12 +584,12 @@ func TestRequestWaitDropped(t *testing.T) {
 	var stdout bytes.Buffer
 	_, err = client.RequestWait([]string{"echo", "hi"}, "/", "", func(id string) {
 		client.Exec(id, s.codeFor(t, id), &stdout, &bytes.Buffer{})
-	}, &bytes.Buffer{}, &bytes.Buffer{})
+	})
 	if err == nil || err.Error() != "request run with its code by elevator exec" || stdout.String() != "hi\n" {
 		t.Errorf("run with code: got %v, exec stdout %q", err, stdout.String())
 	}
 
-	_, err = client.RequestWait([]string{"true"}, "/", "", func(string) {}, &bytes.Buffer{}, &bytes.Buffer{})
+	_, err = client.RequestWait([]string{"true"}, "/", "", func(string) {})
 	if err == nil || err.Error() != "request expired" {
 		t.Errorf("expiry: got %v", err)
 	}
@@ -588,7 +597,7 @@ func TestRequestWaitDropped(t *testing.T) {
 
 func TestRequestWaitShutdown(t *testing.T) {
 	_, _, stop := startServerWith(t, nil, func(s *Server) { s.ui = approvingView{s.ui} })
-	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { stop() }, &bytes.Buffer{}, &bytes.Buffer{})
+	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { stop() })
 	if err == nil || err.Error() != "daemon shutting down" {
 		t.Errorf("got %v, want daemon shutting down", err)
 	}
@@ -600,7 +609,8 @@ type quietDashboard struct{ *dashboard }
 func (quietDashboard) start(string) {}
 func (quietDashboard) stop()        {}
 
-// A click on Approve runs the request on the waiting client's connection.
+// A click on Approve hands the waiting client the code, and the dashboard
+// shows the request approved until the agent runs it.
 func TestDashboardApprovesWaitingRequest(t *testing.T) {
 	defer func(old time.Duration) { armDelay = old }(armDelay)
 	armDelay = 0
@@ -609,10 +619,24 @@ func TestDashboardApprovesWaitingRequest(t *testing.T) {
 		d.act = s
 		s.ui = quietDashboard{d}
 	})
+	var id string
+	code, err := client.RequestWait([]string{"echo", "hi"}, "/", "", func(i string) {
+		id = i
+		d.clickAction(t, actApprove)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := d.screen()
+	if rowOf(rows, "APPROVED  "+id) < 0 || rowOf(rows, "(approved, waiting for the agent to run it)") < 0 {
+		t.Errorf("want the request approved:\n%s", strings.Join(rows, "\n"))
+	}
+	if slices.ContainsFunc(d.buttons, func(b button) bool { return b.act != actToggle }) {
+		t.Errorf("buttons left after approving: %+v", d.buttons)
+	}
 	var stdout bytes.Buffer
-	exit, err := client.RequestWait([]string{"echo", "hi"}, "/", "", func(string) { d.clickAction(t, actApprove) }, &stdout, &bytes.Buffer{})
-	if err != nil || exit != 0 || stdout.String() != "hi\n" {
-		t.Fatalf("got exit %d, err %v, stdout %q", exit, err, stdout.String())
+	if exit, err := client.Exec(id, code, &stdout, &bytes.Buffer{}); err != nil || exit != 0 || stdout.String() != "hi\n" {
+		t.Fatalf("exec: exit %d, err %v, stdout %q", exit, err, stdout.String())
 	}
 	if rows := d.screen(); rowOf(rows, "✔ exited with 0") < 0 {
 		t.Errorf("Past missing the run:\n%s", strings.Join(rows, "\n"))
@@ -645,7 +669,7 @@ func TestRequestWaitClientLeaves(t *testing.T) {
 
 func TestRequestWaitNeedsDashboard(t *testing.T) {
 	s, _ := startServer(t, nil)
-	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { t.Error("request accepted") }, &bytes.Buffer{}, &bytes.Buffer{})
+	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { t.Error("request accepted") })
 	if err == nil || !strings.Contains(err.Error(), "no dashboard") {
 		t.Errorf("got %v, want no dashboard", err)
 	}
@@ -653,23 +677,5 @@ func TestRequestWaitNeedsDashboard(t *testing.T) {
 	defer s.mu.Unlock()
 	if len(s.reqs) != 0 {
 		t.Errorf("refused request left pending")
-	}
-}
-
-// If the agent left just as the user approved, the command doesn't run.
-func TestApproveAfterClientLeft(t *testing.T) {
-	s, out := startApprovingServer(t, nil)
-	ran := filepath.Join(shortTempDir(t), "ran")
-	p := s.add(context.Background(), proto.Request{Argv: []string{"touch", ran}, Cwd: "/", Wait: true}, peer{})
-	s.approve(p.id)
-	gone := make(chan struct{})
-	close(gone)
-	conn, other := net.Pipe()
-	defer conn.Close()
-	defer other.Close()
-	s.await(context.Background(), conn, p, gone)
-	waitFor(t, out, p.id+": approved, but the agent stopped waiting before it ran")
-	if _, err := os.Stat(ran); err == nil {
-		t.Error("the command ran")
 	}
 }

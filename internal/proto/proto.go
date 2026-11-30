@@ -31,8 +31,8 @@ type Request struct {
 	ID     string   `json:"id,omitempty"`
 	Code   string   `json:"code,omitempty"`
 	// Wait keeps an OpRequest connection open after the RequestResponse until
-	// the user approves the request in the dashboard. Then it streams like an
-	// OpExec; if the request is dropped instead, a FrameError says why.
+	// the user approves the request in the dashboard. A second RequestResponse
+	// then carries the code for OpExec, or says why the request was dropped.
 	Wait bool `json:"wait,omitempty"`
 }
 
@@ -40,6 +40,7 @@ type Request struct {
 type RequestResponse struct {
 	OK    bool   `json:"ok"`
 	ID    string `json:"id,omitempty"`
+	Code  string `json:"code,omitempty"`
 	Error string `json:"error,omitempty"`
 }
 

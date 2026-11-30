@@ -30,40 +30,30 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 }
 
 // await waits, on the connection of a `request --wait` client, for the user to
-// approve the request in the dashboard, then runs it there. If the client goes
-// away first, the request stays pending: its code still works.
-// gone is closed once the client goes away.
-func (s *Server) await(ctx context.Context, conn net.Conn, p *pending, gone <-chan struct{}) {
+// approve the request in the dashboard, then sends the client the code to run
+// it with exec. If the client goes away first, the request stays pending: its
+// code still works. gone is closed once the client goes away.
+func (s *Server) await(conn net.Conn, p *pending, gone <-chan struct{}) {
 	select {
+	case <-p.approval:
+		json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id, Code: p.code})
 	case <-p.ctx.Done():
+		s.mu.Lock()
+		why := p.why
+		s.mu.Unlock()
+		if why == "" {
+			replyError(conn, "daemon shutting down")
+		} else {
+			replyError(conn, "request "+why)
+		}
 	case <-gone:
 		s.mu.Lock()
-		still := s.reqs[p.id] == p
-		if still {
-			p.waiting = false
-		}
+		still := s.reqs[p.id] == p && p.waiting
+		p.waiting = false
 		s.mu.Unlock()
 		if still {
 			s.ui.detached(p.id)
-			return
 		}
-	}
-
-	s.mu.Lock()
-	why := p.why
-	s.mu.Unlock()
-	switch why {
-	case whyApproved:
-		select {
-		case <-gone:
-			s.ui.finished(p.id, outcomeDropped, "approved, but the agent stopped waiting before it ran")
-		default:
-			s.run(ctx, conn, p, gone)
-		}
-	case "":
-		json.NewEncoder(conn).Encode(proto.Frame{T: proto.FrameError, Error: "daemon shutting down"})
-	default:
-		json.NewEncoder(conn).Encode(proto.Frame{T: proto.FrameError, Error: "request " + why})
 	}
 }
 
