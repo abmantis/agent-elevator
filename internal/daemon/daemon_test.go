@@ -655,3 +655,21 @@ func TestRequestWaitNeedsDashboard(t *testing.T) {
 		t.Errorf("refused request left pending")
 	}
 }
+
+// If the agent left just as the user approved, the command doesn't run.
+func TestApproveAfterClientLeft(t *testing.T) {
+	s, out := startApprovingServer(t, nil)
+	ran := filepath.Join(shortTempDir(t), "ran")
+	p := s.add(context.Background(), proto.Request{Argv: []string{"touch", ran}, Cwd: "/", Wait: true}, peer{})
+	s.approve(p.id)
+	gone := make(chan struct{})
+	close(gone)
+	conn, other := net.Pipe()
+	defer conn.Close()
+	defer other.Close()
+	s.await(context.Background(), conn, p, gone)
+	waitFor(t, out, p.id+": approved, but the agent stopped waiting before it ran")
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("the command ran")
+	}
+}

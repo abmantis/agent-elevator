@@ -841,9 +841,10 @@ func (d *dashboard) disarmHidden() {
 	}
 }
 
-// codeLine shows a pending request's code and buttons, on screen row y: Deny,
-// and Approve while the agent waits for it. The buttons take clicks once they
-// have stayed in place for armDelay; until then they're dim. d.mu must be held.
+// codeLine shows a pending request's code on screen row y, with Approve and
+// Deny buttons while the agent waits for it, else "(not waited)". The buttons
+// take clicks once they have stayed in place for armDelay; until then they're
+// dim. d.mu must be held.
 func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 	type btn struct {
 		i     int
@@ -852,17 +853,17 @@ func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 		sgr   string
 	}
 	segs := []seg{{"code for " + e.id + ": ", "1"}, {e.code, "1;32"}}
+	if !e.waiting {
+		return clipSegs(append(segs, seg{"   (not waited)", sgrDim}), w)
+	}
 	var btns []btn
 	add := func(act action, label, sgr string) {
 		segs = append(segs, seg{"   ", ""})
 		btns = append(btns, btn{len(segs), act, label, sgr})
 		segs = append(segs, seg{label, sgrDim})
 	}
-	if e.waiting {
-		add(actApprove, "[ approve ]", sgrApprove)
-	}
+	add(actApprove, "[ approve ]", sgrApprove)
 	add(actDeny, "[ deny ]", sgrDeny)
-	segs = append(segs, seg{"   only share the code if you want to run this command", sgrDim})
 	segs = clipSegs(segs, w)
 	for i, b := range btns {
 		if b.i >= len(segs) || segs[b.i].text != b.label {

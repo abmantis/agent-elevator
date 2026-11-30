@@ -31,7 +31,7 @@ elevator daemon [--no-notify] [--notify-code]
 
 The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVATOR_SOCKET`, on both sides).
 
-In a terminal, the daemon shows a dashboard: **Active** (pending requests, each with its code after the command, and running commands) on top, **Past** below. Next to the code, `[ deny ]` drops the request, and `[ approve ]`, shown while the agent waits (`request --wait`), runs it. Click a section's `[ expand ]` button (or press `a` / `p`) to make it fill the window, and `[ collapse ]` (or `Esc`) to go back. Scroll with the mouse wheel, arrows or PgUp/PgDn, jump to the next or previous request with `n` / `N` and to the top or end with `g` / `G`; `Tab` switches the section the keys act on. Hold Shift to select text. On exit it prints the past requests. Without a terminal (e.g. output redirected), it prints a log instead.
+In a terminal, the daemon shows a dashboard: **Active** (pending requests, each with its code after the command, and running commands) on top, **Past** below. While the agent waits (`request --wait`), `[ approve ]` and `[ deny ]` next to the code run or drop the request; otherwise the code is marked `(not waited)`. Click a section's `[ expand ]` button (or press `a` / `p`) to make it fill the window, and `[ collapse ]` (or `Esc`) to go back. Scroll with the mouse wheel, arrows or PgUp/PgDn, jump to the next or previous request with `n` / `N` and to the top or end with `g` / `G`; `Tab` switches the section the keys act on. Hold Shift to select text. On exit it prints the past requests. Without a terminal (e.g. output redirected), it prints a log instead.
 
 Each request also sends a desktop notification with a **Copy code** button that puts the code on the Wayland clipboard, ready to paste into the agent's chat.
 
@@ -46,7 +46,8 @@ Add something like this to the agent's instructions:
 ```markdown
 To run a command outside the sandbox, use `elevator request --wait --reason "<why>" -- <command> [args...]`.
 It waits for the user to approve it, then runs it and prints its output.
-If it gets interrupted, ask the user for the 4-digit code and run `elevator exec <id> <code>`.
+Run it in the background if you can, so the user can keep talking to you while it waits.
+If the user gives you a 4-digit code instead, or the wait gets interrupted, run `elevator exec <id> <code>` (ask the user for the code if needed).
 If you no longer need a pending request, run `elevator cancel <id>`.
 The command runs without a shell; wrap it in `sh -c '...'` only if you need shell features.
 ```

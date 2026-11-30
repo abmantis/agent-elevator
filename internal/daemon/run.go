@@ -32,8 +32,8 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 // await waits, on the connection of a `request --wait` client, for the user to
 // approve the request in the dashboard, then runs it there. If the client goes
 // away first, the request stays pending: its code still works.
-func (s *Server) await(ctx context.Context, conn net.Conn, p *pending) {
-	gone := watchClient(conn)
+// gone is closed once the client goes away.
+func (s *Server) await(ctx context.Context, conn net.Conn, p *pending, gone <-chan struct{}) {
 	select {
 	case <-p.ctx.Done():
 	case <-gone:

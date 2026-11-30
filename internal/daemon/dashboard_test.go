@@ -114,7 +114,7 @@ func TestDashboardLifecycle(t *testing.T) {
 		t.Fatalf("want Active above Past:\n%s", strings.Join(rows, "\n"))
 	}
 	var at []int
-	for _, want := range []string{"15:04:05  PENDING  aaaa1111   expires ", "reason:  build it", "command: make test", "cwd:     /home/u/proj", "from:    pid 42 claude", "code for aaaa1111: 4821"} {
+	for _, want := range []string{"15:04:05  PENDING  aaaa1111   expires ", "reason:  build it", "command: make test", "cwd:     /home/u/proj", "from:    pid 42 claude", "code for aaaa1111: 4821   (not waited)"} {
 		i := rowOf(rows, want)
 		if i < active || i > past {
 			t.Errorf("Active section missing %q:\n%s", want, strings.Join(rows, "\n"))
@@ -590,7 +590,7 @@ func TestDashboardApproveDeny(t *testing.T) {
 	if rowOf(rows, "PENDING  aaaa1111") != rowOf(rows, "agent waiting for approval") {
 		t.Errorf("head doesn't say the agent waits:\n%s", strings.Join(rows, "\n"))
 	}
-	if rowOf(rows, "command: make test") > rowOf(rows, "code for aaaa1111: 4821   [ approve ]   [ deny ]") {
+	if rowOf(rows, "command: make test") > rowOf(rows, "code for aaaa1111: 4821   [ approve ]   [ deny ] ") {
 		t.Errorf("want the buttons with the code, after the command:\n%s", strings.Join(rows, "\n"))
 	}
 	if e := d.active[0]; d.wake.IsZero() || !d.wake.Equal(e.armed) {
@@ -611,26 +611,79 @@ func TestDashboardApproveDeny(t *testing.T) {
 		t.Fatalf("got %+v, want aaaa1111 approved and denied", f)
 	}
 
-	// Once the agent stops waiting, Approve goes and Deny moves, so it re-arms.
+	// Once the agent stops waiting, the buttons go.
 	d.detached("aaaa1111")
 	rows = d.screen()
-	if rowOf(rows, "[ approve ]") >= 0 || rowOf(rows, "agent waiting") >= 0 || rowOf(rows, "the agent stopped waiting") < 0 {
-		t.Errorf("want approve gone after detaching:\n%s", strings.Join(rows, "\n"))
+	if rowOf(rows, "code for aaaa1111: 4821   (not waited)") < 0 || rowOf(rows, "agent waiting") >= 0 || rowOf(rows, "the agent stopped waiting") < 0 {
+		t.Errorf("want the code not waited after detaching:\n%s", strings.Join(rows, "\n"))
 	}
-	d.clickAction(t, actDeny)
-	if len(f.denied) != 1 {
-		t.Errorf("click on a moved button went through")
+	if slices.ContainsFunc(d.buttons, func(b button) bool { return b.act != actToggle }) {
+		t.Errorf("buttons left after detaching: %+v", d.buttons)
 	}
+}
 
-	// Buttons that were hidden re-arm when they show again, even in the
-	// same place: the agent could move other entries meanwhile.
-	d.active[0].armed = time.Now().Add(-time.Second)
-	d.screen()
-	d.keys("p")
-	d.screen()
-	d.keys("\x1b")
-	d.clickAction(t, actDeny)
-	if len(f.denied) != 1 {
-		t.Errorf("click on a button that just showed again went through")
+// Buttons re-arm whenever they move or show again: the agent can move them
+// by changing other requests.
+func TestDashboardButtonsRearm(t *testing.T) {
+	defer func(old time.Duration) { armDelay = old }(armDelay)
+	armDelay = time.Hour
+	d := testDashboard(100, 40)
+	f := &fakeActions{}
+	d.act = f
+	d.request(testPending("aaaa1111", "ls"))
+	p := testPending("bbbb2222", "ls")
+	p.waiting = true
+	d.request(p)
+	for _, tc := range []struct {
+		name string
+		move func()
+	}{
+		{"request above gained a note", func() { d.event("aaaa1111", "wrong code (attempt 1 of 3)") }},
+		{"request above left", func() { d.finished("aaaa1111", outcomeDropped, "cancelled") }},
+		{"hidden and shown again", func() { d.keys("p"); d.screen(); d.keys("\x1b") }},
+	} {
+		d.screen()
+		d.find("bbbb2222").armed = time.Now().Add(-time.Second)
+		d.clickAction(t, actApprove)
+		n := len(f.approved)
+		if n == 0 {
+			t.Fatalf("%s: armed button took no click", tc.name)
+		}
+		tc.move()
+		d.clickAction(t, actApprove)
+		if len(f.approved) != n {
+			t.Errorf("%s: click on the button went through right after", tc.name)
+		}
+	}
+}
+
+// A narrow terminal can cut buttons off: those take no clicks, and the rest
+// take them where they're drawn.
+func TestDashboardNarrowButtons(t *testing.T) {
+	for _, tc := range []struct {
+		width int
+		want  []string
+	}{
+		{minWidth, nil},
+		{45, []string{"[ approve ]"}},
+		{100, []string{"[ approve ]", "[ deny ]"}},
+	} {
+		d := testDashboard(tc.width, 30)
+		p := testPending("aaaa1111", "ls")
+		p.waiting = true
+		d.request(p)
+		rows := d.screen()
+		var got []string
+		for _, b := range d.buttons {
+			if b.act != actToggle {
+				got = append(got, string([]rune(rows[b.row-1])[b.col0-1:b.col1-1]))
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("width %d: buttons %q, want %q:\n%s", tc.width, got, tc.want, strings.Join(rows, "\n"))
+		}
+		if tc.want == nil && !d.wake.IsZero() {
+			t.Errorf("width %d: redraw scheduled with no buttons", tc.width)
+		}
 	}
 }
