@@ -26,11 +26,13 @@ const usage = `Agent Elevator: run commands outside the sandbox, approved by the
 one-time code or in the Agent Elevator dashboard.
 
 usage:
-  elevator request [--wait] [--reason TEXT] [--cwd DIR] -- COMMAND [ARGS...]
+  elevator request [--wait] [--ttl DURATION] [--reason TEXT] [--cwd DIR] -- COMMAND [ARGS...]
       Submit a command for approval and print its request id. Then ask the user
       for the 4-digit code shown in the Agent Elevator terminal.
       With --wait, wait for the user to approve it in the Agent Elevator
       dashboard instead, then print the exec command, with the code, to run it.
+      The request expires after 15m, or after --ttl (e.g. 2h, up to the
+      daemon's --max-ttl), if it hasn't been run by then.
 
   elevator exec ID CODE
       Run an approved command, streaming its output. Exits with the command's
@@ -39,8 +41,9 @@ usage:
   elevator cancel ID
       Cancel a pending request you no longer need.
 
-  elevator daemon [--no-notify] [--notify-code]
+  elevator daemon [--no-notify] [--notify-code] [--max-ttl DURATION]
       Run the approval daemon, outside the sandbox, in a terminal agents can't see.
+      --max-ttl is the longest --ttl a request may ask for (default 24h).
 
 Commands run as your user, outside the sandbox, without a shell, with the
 daemon's environment.
@@ -81,6 +84,7 @@ func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	noNotify := fs.Bool("no-notify", false, "don't send desktop notifications")
 	fs.BoolVar(&cfg.NotifyCode, "notify-code", false, "include the code in notifications (only if agents can't read them)")
+	fs.DurationVar(&cfg.MaxCodeTTL, "max-ttl", cfg.MaxCodeTTL, "longest --ttl a request may ask for")
 	fs.Parse(args)
 	if fs.NArg() > 0 {
 		return fmt.Errorf("daemon: unexpected argument %q", fs.Arg(0))
@@ -100,10 +104,14 @@ func runRequest(args []string) error {
 	reason := fs.String("reason", "", "why the command is needed (shown to the user)")
 	cwd := fs.String("cwd", "", "working directory outside the sandbox (default: current directory)")
 	wait := fs.Bool("wait", false, "wait for the user to approve in the dashboard, then print the code")
+	ttl := fs.Duration("ttl", 0, "how long the request stays valid, e.g. 2h (default: the daemon's, 15m)")
 	fs.Parse(args)
 	argv := fs.Args()
 	if len(argv) == 0 {
 		return errors.New("request: missing command; usage: elevator request [--reason TEXT] -- COMMAND [ARGS...]")
+	}
+	if *ttl < 0 {
+		return errors.New("request: --ttl must be positive")
 	}
 
 	dir := *cwd
@@ -121,7 +129,7 @@ func runRequest(args []string) error {
 
 	if *wait {
 		var id string
-		code, err := client.RequestWait(argv, dir, *reason, func(i string) {
+		code, err := client.RequestWait(argv, dir, *reason, *ttl, func(i string) {
 			id = i
 			fmt.Printf("Request %s submitted, waiting for the user to approve it.\nIf this gets interrupted, ask the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
 		})
@@ -132,7 +140,7 @@ func runRequest(args []string) error {
 		return nil
 	}
 
-	id, err := client.Request(argv, dir, *reason)
+	id, err := client.Request(argv, dir, *reason, *ttl)
 	if err != nil {
 		return err
 	}

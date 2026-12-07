@@ -4,7 +4,7 @@ Lets sandboxed agents (firejail) run commands outside their sandbox, as the same
 
 ## Flow
 
-1. Agent: `elevator request [--reason TEXT] [--cwd DIR] -- argv...` → prints request id, exits.
+1. Agent: `elevator request [--ttl DURATION] [--reason TEXT] [--cwd DIR] -- argv...` → prints request id, exits.
 2. Daemon (outside sandbox): shows request + 4-digit code in its terminal, sends a desktop notification.
 3. User gives the code to the agent via chat.
 4. Agent: `elevator exec <id> <code>` → daemon runs the stored command, streams stdout/stderr live, client exits with the command's exit code.
@@ -27,7 +27,8 @@ Socket: `$XDG_RUNTIME_DIR/agent-elevator/sock` (pathname socket, dir `0700`, soc
 Newline-delimited JSON over `SOCK_STREAM`, one connection per command.
 
 Requests:
-- `{"op":"request","argv":[...],"cwd":"...","reason":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
+- `{"op":"request","argv":[...],"cwd":"...","reason":"...","ttl":N}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
+  - `ttl` (optional): seconds the request stays redeemable; 0 or absent means the default (15 min). Refused if negative or above the daemon's `--max-ttl` (default 24h).
   - With `"wait":true`, after the response the connection stays open until the user approves in the dashboard, then `{"ok":true,"id":"...","code":"1234"}`. If the request is dropped instead (denied, expired, cancelled, revoked, run with its code), `{"ok":false,"error":"request <why>"}`. Refused when the daemon has no dashboard.
 - `{"op":"cancel","id":"..."}` → `{"ok":true,"id":"..."}` or `{"ok":false,"error":"..."}`
 - `{"op":"exec","id":"...","code":"1234"}` → stream of:
@@ -41,7 +42,7 @@ Requests:
 - Peer info via `SO_PEERCRED` (host pid even across firejail pid ns): uid, pid, `/proc/<pid>/cmdline`, `/proc/<pid>/cwd`, firejail sandbox name if detectable.
 - Only peers with the daemon's uid are accepted.
 - Request validation: non-empty argv; cwd must be absolute and an existing directory on the host.
-- Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 15 min, max 3 wrong attempts → request deleted.
+- Code: `crypto/rand`, 4 digits, bound to request id, single use, TTL 15 min (or the request's `ttl`, up to `--max-ttl`), max 3 wrong attempts → request deleted.
 - Global failure budget: 5 wrong codes in total → exec disabled until daemon restart. Without it, an agent could open many requests and guess 3 times on each.
 - Terminal display: full argv (shell-quoted), cwd, reason, peer info, code, warnings. Log view text: "Only share this code if you want to run this command."
 - In a foreground terminal: a full-screen dashboard (stdlib only, alternate screen, SGR mouse) with Active (pending + running) and Past sections, each expandable to the full window. Active fields are wrapped, never truncated. Otherwise a line log.

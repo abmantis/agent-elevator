@@ -41,7 +41,8 @@ type pending struct {
 	stop context.CancelFunc
 }
 
-func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
+// add stores req as a pending request that expires after ttl.
+func (s *Server) add(ctx context.Context, req proto.Request, pr peer, ttl time.Duration) *pending {
 	now := time.Now()
 	p := &pending{
 		code:     randomCode(),
@@ -51,7 +52,7 @@ func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
 		peer:     pr,
 		warnings: warnings(req.Argv, req.Cwd, pr.Cwd),
 		created:  now,
-		expires:  now.Add(s.cfg.CodeTTL),
+		expires:  now.Add(ttl),
 		waiting:  req.Wait,
 		approval: make(chan struct{}),
 	}
@@ -67,7 +68,7 @@ func (s *Server) add(ctx context.Context, req proto.Request, pr peer) *pending {
 	}
 	s.reqs[p.id] = p
 	id := p.id
-	p.timer = time.AfterFunc(s.cfg.CodeTTL, func() { s.expire(id) })
+	p.timer = time.AfterFunc(ttl, func() { s.expire(id) })
 	return p
 }
 

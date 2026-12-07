@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -155,7 +156,7 @@ func TestRequestAndExec(t *testing.T) {
 	cwd := shortTempDir(t)
 
 	argv := []string{"sh", "-c", "echo out; echo err >&2; pwd; exit 3"}
-	id, err := client.Request(argv, cwd, "testing")
+	id, err := client.Request(argv, cwd, "testing", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +190,7 @@ func TestRequestAndExec(t *testing.T) {
 
 func TestCancel(t *testing.T) {
 	s, out := startServer(t, func(c *Config) { c.MaxFailures = 1 })
-	id, err := client.Request([]string{"true"}, "/", "")
+	id, err := client.Request([]string{"true"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +208,7 @@ func TestCancel(t *testing.T) {
 	}
 
 	// Cancelling doesn't use up the wrong-code budget (MaxFailures is 1).
-	id, err = client.Request([]string{"true"}, "/", "")
+	id, err = client.Request([]string{"true"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,20 +219,20 @@ func TestCancel(t *testing.T) {
 
 func TestRequestValidation(t *testing.T) {
 	startServer(t, nil)
-	if _, err := client.Request([]string{"true"}, "/nonexistent-dir", ""); err == nil {
+	if _, err := client.Request([]string{"true"}, "/nonexistent-dir", "", 0); err == nil {
 		t.Error("nonexistent cwd accepted")
 	}
-	if _, err := client.Request([]string{"true"}, "relative", ""); err == nil {
+	if _, err := client.Request([]string{"true"}, "relative", "", 0); err == nil {
 		t.Error("relative cwd accepted")
 	}
-	if _, err := client.Request(nil, "/", ""); err == nil {
+	if _, err := client.Request(nil, "/", "", 0); err == nil {
 		t.Error("empty command accepted")
 	}
 }
 
 func TestStartFailure(t *testing.T) {
 	s, _ := startServer(t, nil)
-	id, err := client.Request([]string{"definitely-not-a-command-xyz"}, "/", "")
+	id, err := client.Request([]string{"definitely-not-a-command-xyz"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +243,7 @@ func TestStartFailure(t *testing.T) {
 
 func TestWrongCodeRevokesRequest(t *testing.T) {
 	s, out := startServer(t, nil)
-	id, err := client.Request([]string{"true"}, "/", "")
+	id, err := client.Request([]string{"true"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +265,7 @@ func TestWrongCodeRevokesRequest(t *testing.T) {
 func TestTooManyFailuresDisablesExec(t *testing.T) {
 	s, out := startServer(t, func(c *Config) { c.MaxFailures = 2 })
 	for range 2 {
-		id, err := client.Request([]string{"true"}, "/", "")
+		id, err := client.Request([]string{"true"}, "/", "", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +273,7 @@ func TestTooManyFailuresDisablesExec(t *testing.T) {
 	}
 	waitFor(t, out, "exec is disabled until the daemon is restarted")
 
-	id, err := client.Request([]string{"true"}, "/", "")
+	id, err := client.Request([]string{"true"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +284,7 @@ func TestTooManyFailuresDisablesExec(t *testing.T) {
 
 func TestExpiry(t *testing.T) {
 	s, out := startServer(t, func(c *Config) { c.CodeTTL = 50 * time.Millisecond })
-	id, err := client.Request([]string{"true"}, "/", "")
+	id, err := client.Request([]string{"true"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,9 +295,55 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
+func TestRequestTTL(t *testing.T) {
+	s, out := startServer(t, func(c *Config) { c.MaxCodeTTL = 2 * time.Hour })
+	for ttl, want := range map[time.Duration]time.Duration{
+		0:                       15 * time.Minute,
+		time.Hour:               time.Hour,
+		2 * time.Hour:           2 * time.Hour,
+		1500 * time.Millisecond: 2 * time.Second,
+	} {
+		id, err := client.Request([]string{"true"}, "/", "", ttl)
+		if err != nil {
+			t.Fatalf("ttl %s: %v", ttl, err)
+		}
+		s.mu.Lock()
+		p := s.reqs[id]
+		got := p.expires.Sub(p.created)
+		s.mu.Unlock()
+		if got != want {
+			t.Errorf("ttl %s: expires after %s, want %s", ttl, got, want)
+		}
+	}
+
+	for _, ttl := range []time.Duration{2*time.Hour + time.Second, -time.Hour} {
+		if _, err := client.Request([]string{"true"}, "/", "", ttl); err == nil || !strings.Contains(err.Error(), "ttl must be between 1s and 2h0m0s") {
+			t.Errorf("ttl %s: got %v, want refused", ttl, err)
+		}
+	}
+	// A TTL too large for a Duration is refused, not wrapped around.
+	conn, err := net.Dial("unix", proto.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	json.NewEncoder(conn).Encode(proto.Request{Op: proto.OpRequest, Argv: []string{"true"}, Cwd: "/", TTL: math.MaxInt64})
+	var resp proto.RequestResponse
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil || resp.OK || !strings.Contains(resp.Error, "ttl must be between") {
+		t.Errorf("huge ttl: %v %+v", err, resp)
+	}
+
+	// The request's TTL, not the daemon's default, sets when it expires.
+	id, err := client.Request([]string{"true"}, "/", "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, out, id+": expired")
+}
+
 func TestClientDisconnectKillsCommand(t *testing.T) {
 	s, out := startServer(t, nil)
-	id, err := client.Request([]string{"sleep", "30"}, "/", "")
+	id, err := client.Request([]string{"sleep", "30"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +359,7 @@ func TestClientDisconnectKillsCommand(t *testing.T) {
 
 func TestStalledClientKillsCommand(t *testing.T) {
 	s, out := startServer(t, func(c *Config) { c.OutputStall = 200 * time.Millisecond })
-	id, err := client.Request([]string{"yes"}, "/", "")
+	id, err := client.Request([]string{"yes"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +393,7 @@ func TestFrameEncoderRepeatsFirstError(t *testing.T) {
 
 func TestShutdownKillsCommand(t *testing.T) {
 	s, _, stop := startStoppableServer(t, nil)
-	id, err := client.Request([]string{"sh", "-c", "echo started; exec sleep 30"}, "/", "")
+	id, err := client.Request([]string{"sh", "-c", "echo started; exec sleep 30"}, "/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +431,7 @@ func TestShutdownKillsCommand(t *testing.T) {
 func TestRejectsOtherUID(t *testing.T) {
 	s, out := startServer(t, nil)
 	s.uid = -1
-	if _, err := client.Request([]string{"true"}, "/", ""); err == nil {
+	if _, err := client.Request([]string{"true"}, "/", "", 0); err == nil {
 		t.Error("request from other uid accepted")
 	}
 	waitFor(t, out, "rejected connection from uid")
@@ -450,7 +497,7 @@ func TestNotifyCopy(t *testing.T) {
 				click = fakeNotify(t, c, dir)
 				c.NotifyCode = notifyCode
 			})
-			id, err := client.Request([]string{"true"}, "/", "")
+			id, err := client.Request([]string{"true"}, "/", "", 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -501,7 +548,7 @@ func TestNotifyStopsWhenNotPending(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := shortTempDir(t)
 			s, out := startServer(t, func(c *Config) { fakeNotify(t, c, dir) })
-			id, err := client.Request([]string{"true"}, "/", "")
+			id, err := client.Request([]string{"true"}, "/", "", 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -541,7 +588,7 @@ func TestMalformedIDRefused(t *testing.T) {
 func TestRequestWaitApprove(t *testing.T) {
 	s, out := startApprovingServer(t, nil)
 	var id string
-	code, err := client.RequestWait([]string{"sh", "-c", "echo out; exit 3"}, "/", "testing", func(i string) {
+	code, err := client.RequestWait([]string{"sh", "-c", "echo out; exit 3"}, "/", "testing", 0, func(i string) {
 		id = i
 		s.approve(id)
 	})
@@ -567,7 +614,7 @@ func TestRequestWaitApprove(t *testing.T) {
 func TestRequestWaitDropped(t *testing.T) {
 	s, out := startApprovingServer(t, func(c *Config) { c.CodeTTL = 200 * time.Millisecond })
 	var id string
-	_, err := client.RequestWait([]string{"true"}, "/", "", func(i string) {
+	_, err := client.RequestWait([]string{"true"}, "/", "", 0, func(i string) {
 		id = i
 		s.deny(id)
 	})
@@ -576,20 +623,20 @@ func TestRequestWaitDropped(t *testing.T) {
 	}
 	waitFor(t, out, id+": denied")
 
-	_, err = client.RequestWait([]string{"true"}, "/", "", func(id string) { client.Cancel(id) })
+	_, err = client.RequestWait([]string{"true"}, "/", "", 0, func(id string) { client.Cancel(id) })
 	if err == nil || err.Error() != "request cancelled" {
 		t.Errorf("cancel: got %v", err)
 	}
 
 	var stdout bytes.Buffer
-	_, err = client.RequestWait([]string{"echo", "hi"}, "/", "", func(id string) {
+	_, err = client.RequestWait([]string{"echo", "hi"}, "/", "", 0, func(id string) {
 		client.Exec(id, s.codeFor(t, id), &stdout, &bytes.Buffer{})
 	})
 	if err == nil || err.Error() != "request run with its code by elevator exec" || stdout.String() != "hi\n" {
 		t.Errorf("run with code: got %v, exec stdout %q", err, stdout.String())
 	}
 
-	_, err = client.RequestWait([]string{"true"}, "/", "", func(string) {})
+	_, err = client.RequestWait([]string{"true"}, "/", "", 0, func(string) {})
 	if err == nil || err.Error() != "request expired" {
 		t.Errorf("expiry: got %v", err)
 	}
@@ -597,7 +644,7 @@ func TestRequestWaitDropped(t *testing.T) {
 
 func TestRequestWaitShutdown(t *testing.T) {
 	_, _, stop := startServerWith(t, nil, func(s *Server) { s.ui = approvingView{s.ui} })
-	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { stop() })
+	_, err := client.RequestWait([]string{"true"}, "/", "", 0, func(string) { stop() })
 	if err == nil || err.Error() != "daemon shutting down" {
 		t.Errorf("got %v, want daemon shutting down", err)
 	}
@@ -620,7 +667,7 @@ func TestDashboardApprovesWaitingRequest(t *testing.T) {
 		s.ui = quietDashboard{d}
 	})
 	var id string
-	code, err := client.RequestWait([]string{"echo", "hi"}, "/", "", func(i string) {
+	code, err := client.RequestWait([]string{"echo", "hi"}, "/", "", 0, func(i string) {
 		id = i
 		d.clickAction(t, actApprove)
 	})
@@ -669,7 +716,7 @@ func TestRequestWaitClientLeaves(t *testing.T) {
 
 func TestRequestWaitNeedsDashboard(t *testing.T) {
 	s, _ := startServer(t, nil)
-	_, err := client.RequestWait([]string{"true"}, "/", "", func(string) { t.Error("request accepted") })
+	_, err := client.RequestWait([]string{"true"}, "/", "", 0, func(string) { t.Error("request accepted") })
 	if err == nil || !strings.Contains(err.Error(), "no dashboard") {
 		t.Errorf("got %v, want no dashboard", err)
 	}

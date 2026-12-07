@@ -21,8 +21,10 @@ type Config struct {
 	// OutputStall kills a command whose client stops reading its output for
 	// this long.
 	OutputStall time.Duration
-	// CodeTTL is how long a request stays redeemable.
+	// CodeTTL is how long a request stays redeemable, unless it asks for a TTL.
 	CodeTTL time.Duration
+	// MaxCodeTTL is the longest TTL a request may ask for.
+	MaxCodeTTL time.Duration
 	// MaxAttempts is the number of wrong codes after which a request is revoked.
 	MaxAttempts int
 	// MaxFailures is the total number of wrong codes after which exec is
@@ -43,6 +45,7 @@ func DefaultConfig() Config {
 	return Config{
 		OutputStall:    time.Minute,
 		CodeTTL:        15 * time.Minute,
+		MaxCodeTTL:     24 * time.Hour,
 		MaxAttempts:    3,
 		MaxFailures:    5,
 		Notify:         true,
@@ -213,13 +216,22 @@ func (s *Server) handleRequest(ctx context.Context, conn net.Conn, req proto.Req
 		replyError(conn, fmt.Sprintf("cwd %q is not a directory outside the sandbox", req.Cwd))
 		return
 	}
+	ttl := s.cfg.CodeTTL
+	if req.TTL != 0 {
+		// Compared in seconds, so a huge TTL can't overflow the Duration.
+		if req.TTL < 0 || req.TTL > int64(s.cfg.MaxCodeTTL/time.Second) {
+			replyError(conn, fmt.Sprintf("ttl must be between 1s and %s (the daemon's --max-ttl)", s.cfg.MaxCodeTTL))
+			return
+		}
+		ttl = time.Duration(req.TTL) * time.Second
+	}
 
 	if req.Wait && !s.ui.canApprove() {
 		replyError(conn, "the daemon has no dashboard to approve requests in; request without --wait and ask the user for the code")
 		return
 	}
 
-	p := s.add(ctx, req, pr)
+	p := s.add(ctx, req, pr, ttl)
 	s.ui.request(p)
 	if s.cfg.Notify {
 		s.wg.Go(func() { s.notify(p) })

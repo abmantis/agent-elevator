@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"github.com/abmantis/agent-elevator/internal/proto"
 )
@@ -41,18 +42,25 @@ func roundTrip(req proto.Request) (proto.RequestResponse, error) {
 	return resp, nil
 }
 
-// Request submits argv for approval and returns the request id.
-func Request(argv []string, cwd, reason string) (string, error) {
-	resp, err := roundTrip(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason})
+// ttlSeconds converts ttl to whole seconds for the wire, rounding up so that
+// any positive ttl stays positive. 0 means the daemon's default.
+func ttlSeconds(ttl time.Duration) int64 {
+	return int64((ttl + time.Second - 1) / time.Second)
+}
+
+// Request submits argv for approval and returns the request id. The request
+// stays redeemable for ttl, or the daemon's default if ttl is 0.
+func Request(argv []string, cwd, reason string, ttl time.Duration) (string, error) {
+	resp, err := roundTrip(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)})
 	return resp.ID, err
 }
 
 // RequestWait submits argv for approval, calls submitted with the request id,
 // and waits for the user to approve it in the daemon's dashboard. It returns
 // the code to run it with Exec. If the request is dropped instead (denied,
-// expired, cancelled), the error says why.
-func RequestWait(argv []string, cwd, reason string, submitted func(id string)) (string, error) {
-	conn, err := dial(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, Wait: true})
+// expired, cancelled), the error says why. ttl is as for Request.
+func RequestWait(argv []string, cwd, reason string, ttl time.Duration, submitted func(id string)) (string, error) {
+	conn, err := dial(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, Wait: true, TTL: ttlSeconds(ttl)})
 	if err != nil {
 		return "", err
 	}

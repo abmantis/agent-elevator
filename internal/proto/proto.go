@@ -34,6 +34,9 @@ type Request struct {
 	// the user approves the request in the dashboard. A second RequestResponse
 	// then carries the code for OpExec, or says why the request was dropped.
 	Wait bool `json:"wait,omitempty"`
+	// TTL is how long, in seconds, an OpRequest stays redeemable. 0 means the
+	// daemon's default.
+	TTL int64 `json:"ttl,omitempty"`
 }
 
 // RequestResponse answers an OpRequest or OpCancel.

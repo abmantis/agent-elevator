@@ -26,8 +26,10 @@ Or try it: `nix run github:abmantis/agent-elevator -- daemon`.
 Outside the sandbox, in a terminal the agents can't read:
 
 ```
-elevator daemon [--no-notify] [--notify-code]
+elevator daemon [--no-notify] [--notify-code] [--max-ttl DURATION]
 ```
+
+`--max-ttl` is the longest `--ttl` a request may ask for (default `24h`).
 
 The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVATOR_SOCKET`, on both sides).
 
@@ -50,12 +52,13 @@ It waits for the user to approve it, then prints the `elevator exec <id> <code>`
 Run the request in the background if you can, so the user can keep talking to you while it waits.
 If the user gives you a 4-digit code instead, or the wait gets interrupted, run `elevator exec <id> <code>` (ask the user for the code if needed).
 If you no longer need a pending request, run `elevator cancel <id>`.
+A request expires after 15 minutes. If you need the code later (e.g. to run the command in an hour), add `--ttl <duration>` (e.g. `--ttl 2h`).
 The command runs without a shell; wrap it in `sh -c '...'` only if you need shell features.
 ```
 
 ## Security model
 
-- The code is the approval. It's bound to one request, single use, expires after 15 minutes, and the request is revoked after 3 wrong codes. After 5 wrong codes in total, exec is disabled until the daemon restarts.
+- The code is the approval. It's bound to one request, single use, expires after 15 minutes (or the request's `--ttl`, up to the daemon's `--max-ttl`), and the request is revoked after 3 wrong codes. After 5 wrong codes in total, exec is disabled until the daemon restarts.
 - Clicking Approve in the dashboard is the approval too, for a request whose agent is waiting on it: it hands that agent the code. It's only in the dashboard, not in notifications. Approve and Deny only take clicks once they've stayed in place for a second, so a request timed to appear (or move) under your cursor doesn't get a click meant for something else. Without a dashboard (no terminal), `request --wait` is refused.
 - The command that runs is the one stored at request time; exec only sends the id and code.
 - Commands run without a shell, with the daemon's environment (nothing from the agent), stdin from `/dev/null`, in their own session and process group, without a controlling terminal (so prompts that open `/dev/tty` fail instead of reaching the daemon's terminal). There is no time limit; the group is killed if the client disconnects or stops reading output for a minute.
