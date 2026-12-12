@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -137,7 +138,16 @@ func (u *logView) request(p *pending) {
 	if p.reason != "" {
 		fmt.Fprintf(&b, "  reason:  %s\n", sanitize(p.reason))
 	}
-	fmt.Fprintf(&b, "  command: %s\n", u.style("1", quoteArgv(p.argv)))
+	if p.script != "" {
+		lines := scriptLines(p.script)
+		fmt.Fprintf(&b, "  script:  %s\n", plural(len(lines), "line"))
+		numW := len(strconv.Itoa(len(lines)))
+		for i, l := range lines {
+			fmt.Fprintf(&b, "    %*d  %s\n", numW, i+1, u.style("1", l))
+		}
+	} else {
+		fmt.Fprintf(&b, "  command: %s\n", u.style("1", quoteArgv(p.argv)))
+	}
 	fmt.Fprintf(&b, "  cwd:     %s\n", quoteArg(p.cwd))
 	fmt.Fprintf(&b, "  from:    %s\n", sanitize(p.peer.String()))
 	for _, w := range p.warnings {
@@ -171,6 +181,9 @@ func (s *Server) notify(p *pending) {
 		summary = truncate(sanitize(p.reason), maxNotifySummary)
 	}
 	body := truncate(quoteArgv(p.argv), maxNotifyCommand)
+	if p.script != "" {
+		body = "script (" + plural(len(scriptLines(p.script)), "line") + ")"
+	}
 	label := "Copy code"
 	if s.cfg.NotifyCode {
 		body += "\ncode: " + p.code
@@ -265,6 +278,29 @@ func escape(s string, ansiC bool) string {
 }
 
 func sanitize(s string) string { return escape(s, false) }
+
+// scriptLines splits script into escaped lines, with tabs expanded to spaces
+// (a tab stop every 8 cells) so its indentation shows.
+func scriptLines(script string) []string {
+	raw := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
+	lines := make([]string, len(raw))
+	for i, l := range raw {
+		var b strings.Builder
+		n := 0
+		for j, part := range strings.Split(l, "\t") {
+			if j > 0 {
+				pad := 8 - n%8
+				b.WriteString(strings.Repeat(" ", pad))
+				n += pad
+			}
+			s := sanitize(part)
+			b.WriteString(s)
+			n += cells(s)
+		}
+		lines[i] = b.String()
+	}
+	return lines
+}
 
 var safeArg = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 

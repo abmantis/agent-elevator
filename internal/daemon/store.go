@@ -26,6 +26,8 @@ type pending struct {
 	created  time.Time
 	expires  time.Time
 	attempts int
+	// script, if set, is run by argv, its interpreter (see scriptArgv).
+	script string
 	// waiting is set while a `request --wait` client waits on its connection
 	// for the user to approve, approved once they did. Guarded by s.mu.
 	waiting  bool
@@ -47,10 +49,11 @@ func (s *Server) add(ctx context.Context, req proto.Request, pr peer, ttl time.D
 	p := &pending{
 		code:     randomCode(),
 		argv:     req.Argv,
+		script:   req.Script,
 		cwd:      req.Cwd,
 		reason:   req.Reason,
 		peer:     pr,
-		warnings: warnings(req.Argv, req.Cwd, pr.Cwd),
+		warnings: warnings(req.Argv, req.Script, req.Cwd, pr.Cwd),
 		created:  now,
 		expires:  now.Add(ttl),
 		waiting:  req.Wait,

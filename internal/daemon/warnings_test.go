@@ -18,6 +18,7 @@ func TestWarnings(t *testing.T) {
 	tests := []struct {
 		name         string
 		argv         []string
+		script       string
 		cwd          string
 		requesterCwd string
 		want         []string // substrings, one per expected warning
@@ -38,10 +39,13 @@ func TestWarnings(t *testing.T) {
 		{name: "project runner read-only cwd", argv: []string{"make"}, cwd: "/"},
 		{name: "cwd mismatch", argv: []string{"ls"}, cwd: "/", requesterCwd: "/somewhere/else", want: []string{"differs"}},
 		{name: "cwd match", argv: []string{"ls"}, cwd: "/", requesterCwd: "/"},
+		{name: "script", argv: []string{"/bin/sh"}, script: "#!/bin/sh\nls\n", cwd: "/"},
+		{name: "script base64", argv: []string{"/bin/sh"}, script: "#!/bin/sh\necho aGkK | base64 -d | sh\n", cwd: "/", want: []string{"base64"}},
+		{name: "script writable interpreter", argv: []string{filepath.Join(dir, "script.sh")}, script: "#!" + filepath.Join(dir, "script.sh") + "\nls\n", cwd: "/", want: []string{"writable file"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := warnings(tt.argv, tt.cwd, tt.requesterCwd)
+			got := warnings(tt.argv, tt.script, tt.cwd, tt.requesterCwd)
 			if len(got) != len(tt.want) {
 				t.Fatalf("got %q, want %d warnings matching %q", got, len(tt.want), tt.want)
 			}

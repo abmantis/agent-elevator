@@ -188,6 +188,75 @@ func TestRequestAndExec(t *testing.T) {
 	}
 }
 
+func TestRequestScript(t *testing.T) {
+	s, out := startServer(t, nil)
+	cwd := shortTempDir(t)
+
+	// The interpreter gets the script as $0, and can read it again.
+	script := "#!/bin/sh -e\necho \"$0\" \"$#\"\nwc -l < \"$0\"\npwd\nexit 3\n"
+	id, err := client.RequestScript(script, cwd, "testing", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"reason:  testing", "script:  5 lines", "    1  #!/bin/sh -e", "    5  exit 3"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("terminal output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exit, err := client.Exec(id, s.codeFor(t, id), &stdout, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit != 3 {
+		t.Errorf("exit code %d, want 3; stderr %q", exit, stderr.String())
+	}
+	wantCwd, _ := filepath.EvalSymlinks(cwd)
+	if got, want := stdout.String(), "/dev/fd/3 0\n5\n"+wantCwd+"\n"; got != want {
+		t.Errorf("stdout %q, want %q", got, want)
+	}
+}
+
+func TestRequestScriptValidation(t *testing.T) {
+	startServer(t, nil)
+	for script, want := range map[string]string{
+		"echo hi\n":          "#! line",
+		"#!sh\necho hi\n":    "absolute path",
+		"#!\necho hi\n":      "absolute path",
+		" #!/bin/sh\necho\n": "#! line",
+	} {
+		if _, err := client.RequestScript(script, "/", "", 0); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("script %q: got %v, want %q", script, err, want)
+		}
+	}
+
+	conn, err := net.Dial("unix", proto.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	json.NewEncoder(conn).Encode(proto.Request{Op: proto.OpRequest, Argv: []string{"true"}, Script: "#!/bin/sh\n", Cwd: "/"})
+	var resp proto.RequestResponse
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil || resp.OK || !strings.Contains(resp.Error, "not both") {
+		t.Errorf("command and script: got %+v, %v", resp, err)
+	}
+}
+
+func TestScriptArgv(t *testing.T) {
+	for script, want := range map[string][]string{
+		"#!/bin/sh":                          {"/bin/sh"},
+		"#!/bin/sh\necho hi":                 {"/bin/sh"},
+		"#! /usr/bin/env  bash -e \necho":    {"/usr/bin/env", "bash -e"},
+		"#!/usr/bin/env\t-S uv run --script": {"/usr/bin/env", "-S uv run --script"},
+	} {
+		got, err := scriptArgv(script)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%q: got %q, %v; want %q", script, got, err, want)
+		}
+	}
+}
+
 func TestCancel(t *testing.T) {
 	s, out := startServer(t, func(c *Config) { c.MaxFailures = 1 })
 	id, err := client.Request([]string{"true"}, "/", "", 0)

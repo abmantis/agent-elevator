@@ -4,11 +4,13 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -204,6 +206,18 @@ func replyError(conn net.Conn, msg string) {
 }
 
 func (s *Server) handleRequest(ctx context.Context, conn net.Conn, req proto.Request, pr peer) {
+	if req.Script != "" {
+		if len(req.Argv) > 0 {
+			replyError(conn, "a request has a command or a script, not both")
+			return
+		}
+		argv, err := scriptArgv(req.Script)
+		if err != nil {
+			replyError(conn, err.Error())
+			return
+		}
+		req.Argv = argv
+	}
 	if len(req.Argv) == 0 || req.Argv[0] == "" {
 		replyError(conn, "empty command")
 		return
@@ -240,6 +254,28 @@ func (s *Server) handleRequest(ctx context.Context, conn net.Conn, req proto.Req
 	if req.Wait {
 		s.await(conn, p, watchClient(conn))
 	}
+}
+
+// scriptArgv returns the interpreter command of script's "#!" line, split like
+// the kernel does: the interpreter, then the rest of the line as one argument.
+func scriptArgv(script string) ([]string, error) {
+	line, _, _ := strings.Cut(script, "\n")
+	rest, ok := strings.CutPrefix(line, "#!")
+	if !ok {
+		return nil, errors.New("the script must start with a #! line")
+	}
+	rest = strings.Trim(rest, " \t")
+	interp, arg := rest, ""
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		interp, arg = rest[:i], strings.TrimLeft(rest[i:], " \t")
+	}
+	if !filepath.IsAbs(interp) {
+		return nil, errors.New("the script's #! interpreter must be an absolute path")
+	}
+	if arg == "" {
+		return []string{interp}, nil
+	}
+	return []string{interp, arg}, nil
 }
 
 func (s *Server) handleCancel(conn net.Conn, req proto.Request, pr peer) {

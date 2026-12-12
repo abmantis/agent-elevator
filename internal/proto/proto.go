@@ -20,6 +20,8 @@ const (
 
 	// MaxRequestSize bounds a single client request.
 	MaxRequestSize = 1 << 20
+	// MaxScriptSize bounds a script, so its request fits in MaxRequestSize.
+	MaxScriptSize = 512 << 10
 )
 
 // Request is the single message a client sends on a connection.
@@ -30,6 +32,9 @@ type Request struct {
 	Reason string   `json:"reason,omitempty"`
 	ID     string   `json:"id,omitempty"`
 	Code   string   `json:"code,omitempty"`
+	// Script is run in place of Argv: the daemon runs the interpreter of its
+	// "#!" line on the script it stores, not on a file the agent can change.
+	Script string `json:"script,omitempty"`
 	// Wait keeps an OpRequest connection open after the RequestResponse until
 	// the user approves the request in the dashboard. A second RequestResponse
 	// then carries the code for OpExec, or says why the request was dropped.

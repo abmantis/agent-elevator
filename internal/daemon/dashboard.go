@@ -42,6 +42,8 @@ const (
 	reasonLines = 3
 	// pastLines bounds a past command's lines unless Past is expanded.
 	pastLines = 3
+	// scriptPreview is how many lines of a script show outside its view.
+	scriptPreview = 4
 	// labelWidth is the width of field labels like "command: ".
 	labelWidth = 9
 	minWidth   = 40
@@ -95,6 +97,16 @@ type entry struct {
 	// commandCut is how many bytes of a past request's command were dropped.
 	commandCut int
 	notes      []note
+	// script holds a script request's lines (see scriptLines), scriptLen how
+	// many it has, and scriptCut how many bytes of a past one were dropped.
+	script    []string
+	scriptLen int
+	scriptCut int
+	// viewLine is the line of lines with the [ view ] button; viewLines caches
+	// the script's view for width viewW.
+	viewLine  int
+	viewLines [][]seg
+	viewW     int
 	// waiting is set while the agent waits for the user to approve, approved
 	// once they did.
 	waiting  bool
@@ -127,6 +139,8 @@ const (
 	actToggle  action = iota // expand or collapse sec
 	actApprove               // approve request id
 	actDeny                  // deny request id
+	actView                  // show the script of request id
+	actClose                 // close the script view
 )
 
 // button is a clickable region of the last frame.
@@ -153,6 +167,10 @@ type dashboard struct {
 	expanded section
 	focus    section
 	scroll   [2]int
+	// viewing is the request whose script fills the window, if any.
+	viewing    *entry
+	viewScroll int
+	viewPage   int
 	// pastAtEnd keeps Past scrolled to its end, showing the latest entry,
 	// until the user scrolls away from it.
 	pastAtEnd bool
@@ -278,7 +296,11 @@ func (d *dashboard) history() string {
 			fmt.Fprintf(&b, "[%s] %s\n", e.ended.Format("15:04:05"), e.noticeText())
 			continue
 		}
-		fmt.Fprintf(&b, "[%s] %s: %s: %s", e.created.Format("15:04:05"), e.id, e.result, clipBytes(e.command, maxHistoryText, e.commandCut))
+		cmd := clipBytes(e.command, maxHistoryText, e.commandCut)
+		if e.script != nil {
+			cmd = "script (" + plural(e.scriptLen, "line") + ")"
+		}
+		fmt.Fprintf(&b, "[%s] %s: %s: %s", e.created.Format("15:04:05"), e.id, e.result, cmd)
 		if e.cwd != "" {
 			fmt.Fprintf(&b, " (in %s)", clipBytes(e.cwd, maxHistoryText, 0))
 		}
@@ -367,6 +389,11 @@ func (d *dashboard) request(p *pending) {
 		expires: p.expires,
 		waiting: p.waiting,
 	}
+	if p.script != "" {
+		e.command = ""
+		e.script = scriptLines(p.script)
+		e.scriptLen = len(e.script)
+	}
 	for _, w := range p.warnings {
 		e.warnings = append(e.warnings, sanitize(w))
 	}
@@ -437,6 +464,10 @@ func (d *dashboard) finished(id string, o outcome, format string, args ...any) {
 		e.commandCut = len(e.command) - len(p)
 		e.command = strings.Clone(p)
 	}
+	if e.script != nil {
+		e.script, e.scriptCut = cutLines(e.script, maxPastCommand)
+		e.viewW = 0
+	}
 	e.from = pastText(e.from)
 	for i, w := range e.warnings {
 		e.warnings[i] = pastText(w)
@@ -446,6 +477,34 @@ func (d *dashboard) finished(id string, o outcome, format string, args ...any) {
 	d.addPast(e)
 	d.mu.Unlock()
 	d.changed()
+}
+
+// cutLines keeps the first n bytes of lines, and says how many it dropped.
+func cutLines(lines []string, n int) ([]string, int) {
+	for i, l := range lines {
+		if len(l) <= n {
+			n -= len(l)
+			continue
+		}
+		kept := slices.Clone(lines[:i])
+		p := runePrefix(l, n)
+		if p != "" {
+			kept = append(kept, strings.Clone(p))
+		}
+		cut := len(l) - len(p)
+		for _, r := range lines[i+1:] {
+			cut += len(r)
+		}
+		return kept, cut
+	}
+	return lines, 0
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
 }
 
 // pastText cuts s to maxPastText bytes, ending in "…" if anything was cut.
@@ -553,6 +612,8 @@ type block struct {
 	head []seg
 	body [][]seg
 	code *entry
+	// view is the request whose body line viewLine gets a [ view ] button.
+	view *entry
 }
 
 func (b block) len() int {
@@ -567,6 +628,21 @@ func (b block) len() int {
 		n++
 	}
 	return n
+}
+
+// viewRow returns the line with the [ view ] button, or -1.
+func (b block) viewRow() int {
+	if b.view == nil {
+		return -1
+	}
+	i := b.view.viewLine
+	if b.gap {
+		i++
+	}
+	if b.head != nil {
+		i++
+	}
+	return i
 }
 
 func (b block) line(i int) []seg {
@@ -702,16 +778,19 @@ func (d *dashboard) frame() []row {
 	}
 	avail := d.height - len(rows) - 1
 	top := len(rows)
-	if d.expanded == secNone {
+	help := " shift+drag select  a/p expand  esc collapse  n/N next/prev  g/G top/end"
+	switch {
+	case d.viewing != nil:
+		rows = append(rows, d.scriptBox(top, avail)...)
+		help = " shift+drag select  esc close  g/G top/end"
+	case d.expanded == secNone:
 		half := (avail + 1) / 2
 		rows = append(rows, d.box(secActive, top, half)...)
 		rows = append(rows, d.box(secPast, top+half, avail-half)...)
-	} else {
+	default:
 		rows = append(rows, d.box(d.expanded, top, avail)...)
 	}
-	rows = append(rows, row{left: clipSegs([]seg{{
-		" shift+drag select  a/p expand  esc collapse  n/N next/prev  g/G top/end", sgrDim,
-	}}, d.width)})
+	rows = append(rows, row{left: clipSegs([]seg{{help, sgrDim}}, d.width)})
 	return rows
 }
 
@@ -754,14 +833,7 @@ func (d *dashboard) box(sec section, top, h int) []row {
 		label = "[ collapse ]"
 	}
 
-	right := []seg{{label, sgrButton}, {"─┐", border}}
-	fill := d.width - 2 - len(title) - segsLen(right)
-	rows := []row{{
-		left:  []seg{{"┌─", border}, {title, "1"}, {strings.Repeat("─", max(fill, 0)), border}},
-		right: right,
-	}}
-	col0 := d.width - segsLen(right) + 1
-	d.buttons = append(d.buttons, button{row: top + 1, col0: col0, col1: col0 + len(label), act: actToggle, sec: sec})
+	rows := []row{d.boxTop(title, label, border, button{row: top + 1, act: actToggle, sec: sec})}
 	d.areas[sec] = [2]int{top + 1, top + h}
 	if h == 1 {
 		return rows
@@ -804,6 +876,8 @@ func (d *dashboard) box(sec section, top, h int) []row {
 		if bi < len(blocks) {
 			if b := blocks[bi]; b.code != nil && li == b.len()-1 {
 				r.left = append(r.left, d.codeLine(b.code, cw, top+1+len(rows))...)
+			} else if li == b.viewRow() {
+				r.left = append(r.left, d.viewButton(b.line(li), b.view, cw, top+1+len(rows))...)
 			} else {
 				r.left = append(r.left, clipSegs(b.line(li), cw)...)
 			}
@@ -813,19 +887,92 @@ func (d *dashboard) box(sec section, top, h int) []row {
 		}
 		rows = append(rows, r)
 	}
+	return append(rows, d.boxBottom(off, inner, total, border))
+}
 
+// boxTop is a box's top border with title, and the button b labelled label at
+// its right end. d.mu must be held.
+func (d *dashboard) boxTop(title, label, border string, b button) row {
+	right := []seg{{label, sgrButton}, {"─┐", border}}
+	fill := d.width - 2 - len(title) - segsLen(right)
+	b.col0 = d.width - segsLen(right) + 1
+	b.col1 = b.col0 + len(label)
+	d.buttons = append(d.buttons, b)
+	return row{
+		left:  []seg{{"┌─", border}, {title, "1"}, {strings.Repeat("─", max(fill, 0)), border}},
+		right: right,
+	}
+}
+
+// boxBottom is a box's bottom border, saying which of total lines show if
+// not all do: inner of them from off.
+func (d *dashboard) boxBottom(off, inner, total int, border string) row {
 	info, infoSGR := "", border
-	if maxScroll > 0 {
+	if total > inner {
 		info = fmt.Sprintf(" lines %d-%d of %d ", off+1, off+inner, total)
-		if off < maxScroll {
+		if off+inner < total {
 			info = fmt.Sprintf(" lines %d-%d of %d, more below ", off+1, off+inner, total)
 			infoSGR = "1;33"
 		}
 	}
-	right = []seg{{info, infoSGR}, {"─┘", border}}
-	fill = d.width - 1 - segsLen(right)
-	rows = append(rows, row{left: []seg{{"└" + strings.Repeat("─", max(fill, 0)), border}}, right: right})
-	return rows
+	right := []seg{{info, infoSGR}, {"─┘", border}}
+	fill := d.width - 1 - segsLen(right)
+	return row{left: []seg{{"└" + strings.Repeat("─", max(fill, 0)), border}}, right: right}
+}
+
+// scriptBox shows the script of the viewed request in full, with line
+// numbers, on h rows from 0-based row top. d.mu must be held.
+func (d *dashboard) scriptBox(top, h int) []row {
+	e := d.viewing
+	const border = "1;36"
+	title := fmt.Sprintf(" Script of %s (%s) ", e.id, plural(e.scriptLen, "line"))
+	rows := []row{d.boxTop(title, "[ close ]", border, button{row: top + 1, act: actClose})}
+	lines := e.scriptView(d.width - 4)
+	inner := max(h-2, 0)
+	d.viewScroll = min(max(d.viewScroll, 0), max(len(lines)-inner, 0))
+	d.viewPage = max(inner-1, 1)
+	for i := range inner {
+		r := row{left: []seg{{"│ ", border}}, right: []seg{{" │", border}}}
+		if j := d.viewScroll + i; j < len(lines) {
+			r.left = append(r.left, lines[j]...)
+		}
+		rows = append(rows, r)
+	}
+	return append(rows, d.boxBottom(d.viewScroll, inner, len(lines), border))
+}
+
+// scriptView is the script with line numbers, wrapped to w cells.
+func (e *entry) scriptView(w int) [][]seg {
+	if e.viewW == w {
+		return e.viewLines
+	}
+	numW := len(strconv.Itoa(len(e.script)))
+	blank := strings.Repeat(" ", numW+2)
+	var lines [][]seg
+	for i, l := range e.script {
+		num := fmt.Sprintf("%*d  ", numW, i+1)
+		for _, part := range wrap(l, w-len(blank), false) {
+			lines = append(lines, []seg{{num, sgrDim}, {part, ""}})
+			num = blank
+		}
+	}
+	if e.scriptCut > 0 {
+		lines = append(lines, []seg{{fmt.Sprintf("(%d more bytes not kept)", e.scriptCut), sgrDim}})
+	}
+	e.viewLines, e.viewW = lines, w
+	return lines
+}
+
+// viewButton adds a [ view ] button to line, on screen row y, if it fits in
+// w cells. Viewing changes nothing, so it needs no arming. d.mu must be held.
+func (d *dashboard) viewButton(line []seg, e *entry, w, y int) []seg {
+	const label = "[ view ]"
+	segs := clipSegs(slices.Concat(line, []seg{{"   ", ""}, {label, sgrButton}}), w)
+	if n := len(segs); n > 0 && segs[n-1].text == label {
+		col0 := contentCol + segsLen(segs[:n-1])
+		d.buttons = append(d.buttons, button{row: y, col0: col0, col1: col0 + len(label), act: actView, id: e.id})
+	}
+	return segs
 }
 
 func (d *dashboard) activeBlocks(w int) []block {
@@ -835,6 +982,9 @@ func (d *dashboard) activeBlocks(w int) []block {
 	blocks := make([]block, len(d.active))
 	for i, e := range d.active {
 		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.body(w, false, false)}
+		if e.script != nil {
+			blocks[i].view = e
+		}
 		if e.started.IsZero() {
 			blocks[i].code = e
 		}
@@ -847,7 +997,7 @@ func (d *dashboard) activeBlocks(w int) []block {
 // d.mu must be held.
 func (d *dashboard) disarmHidden() {
 	for _, e := range d.active {
-		if !slices.ContainsFunc(d.buttons, func(b button) bool { return b.id == e.id }) {
+		if !slices.ContainsFunc(d.buttons, func(b button) bool { return b.id == e.id && (b.act == actApprove || b.act == actDeny) }) {
 			e.btnAt = [2]int{}
 		}
 	}
@@ -971,6 +1121,21 @@ func (e *entry) body(w int, past, clip bool) [][]seg {
 			}
 		}
 	}
+	if e.script != nil {
+		// The script shows in full in its view; here the first lines.
+		lines = append(lines, []seg{{fmt.Sprintf("%-*s", labelWidth, "script:"), sgrDim}, {plural(e.scriptLen, "line"), sgrDim}})
+		e.viewLine = len(lines) - 1
+		n := min(len(e.script), scriptPreview)
+		for _, l := range e.script[:n] {
+			if _, _, cut := clipText(l, vw); cut {
+				l = ellipsize(l, vw)
+			}
+			field("", "", []string{l}, "1")
+		}
+		if more := e.scriptLen - n; more > 0 {
+			field("", "", []string{"(" + plural(more, "more line") + ", view to see them)"}, sgrDim)
+		}
+	}
 	if e.cwd != "" {
 		field("cwd:", sgrDim, wrap(e.cwd, vw, false), "")
 	}
@@ -1002,6 +1167,9 @@ func (d *dashboard) pastBlocks(w int) []block {
 		blocks[i] = block{gap: i > 0, head: e.pastHead(w)}
 		if !e.notice {
 			blocks[i].body = e.body(w, true, clip)
+		}
+		if e.script != nil {
+			blocks[i].view = e
 		}
 	}
 	return blocks
@@ -1143,6 +1311,10 @@ func (d *dashboard) inputOne(b []byte) int {
 }
 
 func (d *dashboard) key(k string) {
+	if d.viewing != nil {
+		d.viewKey(k)
+		return
+	}
 	page := max(d.areas[d.focus][1]-d.areas[d.focus][0]-1, 1)
 	switch k {
 	case "a":
@@ -1183,6 +1355,30 @@ func (d *dashboard) key(k string) {
 	}
 	d.scroll[d.focus] = max(d.scroll[d.focus], 0)
 	d.scrolled()
+}
+
+// viewKey handles a key while a script is viewed: Esc closes the view, the
+// others scroll it like a section.
+func (d *dashboard) viewKey(k string) {
+	switch k {
+	case "esc":
+		d.viewing = nil
+	case "\x0c":
+		d.prev = nil
+	case "k", "csi:A":
+		d.viewScroll--
+	case "j", "csi:B":
+		d.viewScroll++
+	case "csi:5~":
+		d.viewScroll -= d.viewPage
+	case "csi:6~", " ":
+		d.viewScroll += d.viewPage
+	case "g", "csi:H", "csi:1~":
+		d.viewScroll = 0
+	case "G", "csi:F", "csi:4~":
+		d.viewScroll = math.MaxInt32 // clamped by the next frame
+	}
+	d.viewScroll = max(d.viewScroll, 0)
 }
 
 // scrolled keeps Past at its end if the user scrolled to it, and stops if
@@ -1231,7 +1427,9 @@ func (d *dashboard) mouse(params string, press bool) {
 			d.focus = sec
 		}
 	case 64, 65: // wheel up, down
-		if sec != secNone {
+		if d.viewing != nil {
+			d.viewScroll = max(d.viewScroll+(btn&1*2-1)*3, 0)
+		} else if sec != secNone {
 			d.scroll[sec] = max(d.scroll[sec]+(btn&1*2-1)*3, 0)
 			d.scrolled()
 		}
@@ -1240,8 +1438,17 @@ func (d *dashboard) mouse(params string, press bool) {
 
 // press handles a click on b. d.mu must be held.
 func (d *dashboard) press(b button) {
-	if b.act == actToggle {
+	switch b.act {
+	case actToggle:
 		d.toggle(b.sec)
+		return
+	case actView:
+		if e := d.find(b.id); e != nil {
+			d.viewing, d.viewScroll = e, 0
+		}
+		return
+	case actClose:
+		d.viewing = nil
 		return
 	}
 	if d.act == nil || time.Now().Before(b.armed) {

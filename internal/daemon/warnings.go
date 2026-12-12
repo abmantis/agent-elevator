@@ -47,8 +47,9 @@ var obfuscation = []struct {
 const maxFileWarnings = 5
 
 // warnings flags things the user should look at twice before sharing the code.
-// They are heuristics, not a security boundary.
-func warnings(argv []string, cwd, requesterCwd string) []string {
+// They are heuristics, not a security boundary. script is the script argv
+// runs, if any.
+func warnings(argv []string, script, cwd, requesterCwd string) []string {
 	var ws []string
 
 	args := skipEnv(argv)
@@ -63,10 +64,13 @@ func warnings(argv []string, cwd, requesterCwd string) []string {
 			inline = true
 			ws = append(ws, fmt.Sprintf("runs inline %s code: read it carefully", base))
 		}
+		code := script
 		if inline {
-			joined := strings.Join(args, " ")
+			code = strings.Join(args, " ")
+		}
+		if code != "" {
 			for _, o := range obfuscation {
-				if o.re.MatchString(joined) {
+				if o.re.MatchString(code) {
 					ws = append(ws, o.msg)
 				}
 			}

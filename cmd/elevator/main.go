@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,6 +34,11 @@ usage:
       dashboard instead, then print the exec command, with the code, to run it.
       The request expires after 15m, or after --ttl (e.g. 2h, up to the
       daemon's --max-ttl), if it hasn't been run by then.
+
+  elevator request [--wait] [--ttl DURATION] [--reason TEXT] [--cwd DIR] --script FILE
+      Like the above, for a script read from FILE (- for stdin) now. The daemon
+      stores it and runs that copy, with the interpreter of its #! line (an
+      absolute path), so changing FILE later changes nothing.
 
   elevator exec ID CODE
       Run an approved command, streaming its output. Exits with the command's
@@ -105,10 +111,20 @@ func runRequest(args []string) error {
 	cwd := fs.String("cwd", "", "working directory outside the sandbox (default: current directory)")
 	wait := fs.Bool("wait", false, "wait for the user to approve in the dashboard, then print the code")
 	ttl := fs.Duration("ttl", 0, "how long the request stays valid, e.g. 2h (default: the daemon's, 15m)")
+	scriptFile := fs.String("script", "", "run the script in this file (- for stdin) instead of a command")
 	fs.Parse(args)
 	argv := fs.Args()
-	if len(argv) == 0 {
-		return errors.New("request: missing command; usage: elevator request [--reason TEXT] -- COMMAND [ARGS...]")
+	var script string
+	if *scriptFile != "" {
+		if len(argv) > 0 {
+			return errors.New("request: --script takes no command")
+		}
+		var err error
+		if script, err = readScript(*scriptFile); err != nil {
+			return err
+		}
+	} else if len(argv) == 0 {
+		return errors.New("request: missing command; usage: elevator request [--reason TEXT] -- COMMAND [ARGS...], or --script FILE")
 	}
 	if *ttl < 0 {
 		return errors.New("request: --ttl must be positive")
@@ -129,10 +145,16 @@ func runRequest(args []string) error {
 
 	if *wait {
 		var id string
-		code, err := client.RequestWait(argv, dir, *reason, *ttl, func(i string) {
+		submitted := func(i string) {
 			id = i
 			fmt.Printf("Request %s submitted, waiting for the user to approve it.\nIf this gets interrupted, ask the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\n", id, id)
-		})
+		}
+		var code string
+		if script != "" {
+			code, err = client.RequestScriptWait(script, dir, *reason, *ttl, submitted)
+		} else {
+			code, err = client.RequestWait(argv, dir, *reason, *ttl, submitted)
+		}
 		if err != nil {
 			return err
 		}
@@ -140,12 +162,40 @@ func runRequest(args []string) error {
 		return nil
 	}
 
-	id, err := client.Request(argv, dir, *reason, *ttl)
+	var id string
+	if script != "" {
+		id, err = client.RequestScript(script, dir, *reason, *ttl)
+	} else {
+		id, err = client.Request(argv, dir, *reason, *ttl)
+	}
 	if err != nil {
 		return err
 	}
 	fmt.Printf("Request %s submitted.\nAsk the user for the 4-digit code shown in the Agent Elevator terminal, then run:\n  elevator exec %s <code>\nIf you no longer need it, run:\n  elevator cancel %s\n", id, id, id)
 	return nil
+}
+
+// readScript reads the script in file, or stdin for "-".
+func readScript(file string) (string, error) {
+	f := os.Stdin
+	if file != "-" {
+		var err error
+		if f, err = os.Open(file); err != nil {
+			return "", fmt.Errorf("request: %w", err)
+		}
+		defer f.Close()
+	}
+	b, err := io.ReadAll(io.LimitReader(f, proto.MaxScriptSize+1))
+	if err != nil {
+		return "", fmt.Errorf("request: reading the script: %w", err)
+	}
+	if len(b) > proto.MaxScriptSize {
+		return "", fmt.Errorf("request: the script is larger than %d KiB", proto.MaxScriptSize>>10)
+	}
+	if len(b) == 0 {
+		return "", errors.New("request: the script is empty")
+	}
+	return string(b), nil
 }
 
 func runCancel(args []string) error {

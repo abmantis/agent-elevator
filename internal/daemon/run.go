@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -94,7 +95,20 @@ func (s *Server) run(ctx context.Context, conn net.Conn, p *pending, gone <-chan
 	cmd.Stderr = frameWriter{enc, proto.FrameStderr, s.cfg.OutputStall, ctx.Done(), cancel}
 
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	err := func() error {
+		if p.script == "" {
+			return cmd.Start()
+		}
+		f, err := scriptFile(p.script)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		cmd.Args = append(cmd.Args, "/dev/fd/3")
+		cmd.ExtraFiles = []*os.File{f}
+		return cmd.Start()
+	}()
+	if err != nil {
 		s.ui.finished(p.id, outcomeFailed, "failed to start: %v", err)
 		enc.send(proto.Frame{T: proto.FrameError, Error: "failed to start: " + err.Error()})
 		return
@@ -136,6 +150,28 @@ func (s *Server) run(ctx context.Context, conn net.Conn, p *pending, gone <-chan
 		s.ui.finished(p.id, o, "exited with %d after %s", code, elapsed)
 		enc.send(proto.Frame{T: proto.FrameExit, Code: code})
 	}
+}
+
+// oTmpfile is O_TMPFILE, which syscall lacks on some architectures (amd64).
+// __O_TMPFILE is the same on every architecture Go supports on Linux.
+const oTmpfile = 0o20000000 | syscall.O_DIRECTORY
+
+// scriptFile returns a file holding script, for the command to read as
+// /dev/fd/3. The file has no name, so nothing else can open it to change it.
+func scriptFile(script string) (*os.File, error) {
+	f, err := os.OpenFile(os.TempDir(), os.O_RDWR|oTmpfile, 0o400)
+	if err != nil {
+		return nil, fmt.Errorf("creating the script file: %w", err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("writing the script file: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("writing the script file: %w", err)
+	}
+	return f, nil
 }
 
 func exitCode(ps *os.ProcessState) int {

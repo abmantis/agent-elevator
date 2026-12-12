@@ -51,8 +51,13 @@ func ttlSeconds(ttl time.Duration) int64 {
 // Request submits argv for approval and returns the request id. The request
 // stays redeemable for ttl, or the daemon's default if ttl is 0.
 func Request(argv []string, cwd, reason string, ttl time.Duration) (string, error) {
-	resp, err := roundTrip(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)})
-	return resp.ID, err
+	return submit(proto.Request{Argv: argv, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)})
+}
+
+// RequestScript is Request for a script, which the daemon stores and runs
+// with the interpreter of its "#!" line.
+func RequestScript(script, cwd, reason string, ttl time.Duration) (string, error) {
+	return submit(proto.Request{Script: script, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)})
 }
 
 // RequestWait submits argv for approval, calls submitted with the request id,
@@ -60,7 +65,23 @@ func Request(argv []string, cwd, reason string, ttl time.Duration) (string, erro
 // the code to run it with Exec. If the request is dropped instead (denied,
 // expired, cancelled), the error says why. ttl is as for Request.
 func RequestWait(argv []string, cwd, reason string, ttl time.Duration, submitted func(id string)) (string, error) {
-	conn, err := dial(proto.Request{Op: proto.OpRequest, Argv: argv, Cwd: cwd, Reason: reason, Wait: true, TTL: ttlSeconds(ttl)})
+	return submitWait(proto.Request{Argv: argv, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)}, submitted)
+}
+
+// RequestScriptWait is RequestWait for a script, as RequestScript.
+func RequestScriptWait(script, cwd, reason string, ttl time.Duration, submitted func(id string)) (string, error) {
+	return submitWait(proto.Request{Script: script, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)}, submitted)
+}
+
+func submit(req proto.Request) (string, error) {
+	req.Op = proto.OpRequest
+	resp, err := roundTrip(req)
+	return resp.ID, err
+}
+
+func submitWait(req proto.Request, submitted func(id string)) (string, error) {
+	req.Op, req.Wait = proto.OpRequest, true
+	conn, err := dial(req)
 	if err != nil {
 		return "", err
 	}

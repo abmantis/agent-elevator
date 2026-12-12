@@ -2,6 +2,15 @@
 
 Each decision is listed under the date it was made, newest first. "Rejected: not recorded" means the alternatives weren't written down at the time.
 
+## 2026-12-12
+
+### Script requests, with a view of the whole script
+
+`elevator request --script FILE` (`-` for stdin) sends the script's content; the daemon stores it and runs that copy. The script must start with `#!` and an absolute interpreter path. On exec, the daemon writes it to an unnamed file (`O_TMPFILE`, `0400`) and runs `INTERPRETER [ARG] /dev/fd/3`, the `#!` line split like the kernel does. No arguments to the script. The dashboard shows the first 4 lines and a `[ view ]` button that shows the whole script, with line numbers, in place of the sections, for pending, running and past requests.
+
+- Considerations: running a script file (`sh script.sh`) lets the agent change it between approval and exec. An unnamed file is out of reach of the agent, even with a shared `/tmp`, and, unlike a pipe, can be read again (e.g. `uv run --script`). Parsing `#!` in the daemon, instead of exec'ing the file, works on `noexec` temp dirs. `[ view ]` needs no arming: it changes nothing, and hiding a request's Approve and Deny re-arms them.
+- Rejected: not recorded.
+
 ## 2026-12-07
 
 ### Per-request TTL, capped by the daemon

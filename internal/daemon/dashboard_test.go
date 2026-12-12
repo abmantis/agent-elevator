@@ -687,3 +687,109 @@ func TestDashboardNarrowButtons(t *testing.T) {
 		}
 	}
 }
+
+func testScript(lines int) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	for i := 2; i <= lines; i++ {
+		fmt.Fprintf(&b, "echo line %d\n", i)
+	}
+	return b.String()
+}
+
+func TestDashboardScript(t *testing.T) {
+	d := testDashboard(100, 30)
+	p := testPending("aaaa1111", "/bin/sh")
+	p.script = testScript(9) + "\tif x; then\x1b[2J\n"
+	d.request(p)
+	rows := d.screen()
+	at := rowOf(rows, "script:  10 lines   [ view ]")
+	if at < 0 || rowOf(rows, "command:") >= 0 {
+		t.Fatalf("want a script, not a command:\n%s", strings.Join(rows, "\n"))
+	}
+	for i, want := range []string{"#!/bin/sh", "echo line 2", "echo line 3", "echo line 4", "(6 more lines, view to see them)", "cwd:"} {
+		if !strings.Contains(rows[at+1+i], want) {
+			t.Errorf("row %d: want %q:\n%s", at+1+i, want, strings.Join(rows, "\n"))
+		}
+	}
+
+	d.clickAction(t, actView)
+	rows = d.screen()
+	if !strings.Contains(rows[1], " Script of aaaa1111 (10 lines) ") || !strings.HasSuffix(rows[1], "[ close ]─┐") {
+		t.Errorf("want the script's view:\n%s", strings.Join(rows, "\n"))
+	}
+	for _, want := range []string{"│  1  #!/bin/sh ", "│  9  echo line 9 ", `│ 10          if x; then\x1b[2J `} {
+		if rowOf(rows, want) < 0 {
+			t.Errorf("view missing %q:\n%s", want, strings.Join(rows, "\n"))
+		}
+	}
+	if rowOf(rows, "Active") >= 0 || rowOf(rows, "code for") >= 0 {
+		t.Errorf("view shows the sections:\n%s", strings.Join(rows, "\n"))
+	}
+
+	d.keys("\x1b")
+	if rows = d.screen(); rowOf(rows, "Active (1)") < 0 {
+		t.Errorf("esc didn't close the view:\n%s", strings.Join(rows, "\n"))
+	}
+	d.clickAction(t, actView)
+	d.clickAction(t, actClose)
+	if rows = d.screen(); rowOf(rows, "Active (1)") < 0 {
+		t.Errorf("[ close ] didn't close the view:\n%s", strings.Join(rows, "\n"))
+	}
+
+	// Past requests keep their script, and its view.
+	d.finished("aaaa1111", outcomeOK, "exited with 0")
+	d.clickAction(t, actView)
+	if rows = d.screen(); rowOf(rows, "│ 10  ") < 0 {
+		t.Errorf("past request has no view:\n%s", strings.Join(rows, "\n"))
+	}
+	if h := d.history(); !strings.Contains(h, "aaaa1111: exited with 0: script (10 lines)") {
+		t.Errorf("history: %q", h)
+	}
+}
+
+func TestDashboardScriptViewScrolls(t *testing.T) {
+	d := testDashboard(60, 20)
+	p := testPending("aaaa1111", "/bin/sh")
+	p.script = testScript(99) + strings.Repeat("x", 100) + "\n"
+	d.request(p)
+	d.clickAction(t, actView)
+	if rows := d.screen(); rowOf(rows, "lines 1-16 of 101, more below") < 0 {
+		t.Errorf("want more below:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("G")
+	rows := d.screen()
+	last := rowOf(rows, "│ 100  xxx")
+	if last < 0 || !strings.HasPrefix(rows[last+1], "│      xxx") || rowOf(rows, "lines 86-101 of 101") < 0 {
+		t.Errorf("want the end, with the long line wrapped:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("g")
+	if rows := d.screen(); rowOf(rows, "│   1  #!/bin/sh") < 0 {
+		t.Errorf("want the start:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("\x1b[<65;5;5M")
+	if rows := d.screen(); rowOf(rows, "│   4  echo line 4") != 2 {
+		t.Errorf("wheel didn't scroll the view:\n%s", strings.Join(rows, "\n"))
+	}
+}
+
+// Viewing a script hides its buttons, so they re-arm when it closes.
+func TestDashboardScriptViewRearms(t *testing.T) {
+	defer func(old time.Duration) { armDelay = old }(armDelay)
+	armDelay = time.Hour
+	d := testDashboard(100, 30)
+	f := &fakeActions{}
+	d.act = f
+	p := testPending("aaaa1111", "/bin/sh")
+	p.script = testScript(2)
+	p.waiting = true
+	d.request(p)
+	d.screen()
+	d.find("aaaa1111").armed = time.Now().Add(-time.Second)
+	d.clickAction(t, actView)
+	d.clickAction(t, actClose)
+	d.clickAction(t, actApprove)
+	if len(f.approved) > 0 {
+		t.Errorf("click on approve went through right after viewing the script")
+	}
+}
