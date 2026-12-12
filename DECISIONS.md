@@ -4,6 +4,20 @@ Each decision is listed under the date it was made, newest first. "Rejected: not
 
 ## 2026-12-12
 
+### Keyboard control of requests
+
+`j` / `k` and the arrows select a request in the focused section (each section keeps its own selection; Past skips daemon notices). `v` views its script (`Esc` back); in Active, `a a` approves it and `d d` denies it. Line scrolling is left to the wheel and PgUp/PgDn. The first `a` or `d` asks to press it again, with no time limit; any other key cancels. A key press counts like a click on the selected request's button: only when that button is on screen and armed. `e` expands or collapses the focused section, replacing `a` / `p`. Buttons show their key: `[ (a)pprove ]`, `[ (d)eny ]`, `[ (v)iew ]`.
+
+- Considerations: the selection is a request id, set only by the user's keys and cleared when the request leaves its section, so the agent can't put another request under it. Requiring the button on screen and armed keeps the mouse rules (1 s in place, re-armed when it moves or shows again).
+- Rejected: `A` / `P` or keeping `p` for expanding; a time window for the second press; `r` for deny.
+
+### Deny for requests that aren't waited
+
+Every pending request shows `[ (d)eny ]` until it's approved, not only waited ones. `[ (a)pprove ]` stays for waited requests: it hands the code to the waiting agent.
+
+- Considerations: denying only drops a request, like `elevator cancel`.
+- Rejected: not recorded.
+
 ### Script requests, with a view of the whole script
 
 `elevator request --script FILE` (`-` for stdin) sends the script's content; the daemon stores it and runs that copy. The script must start with `#!` and an absolute interpreter path. On exec, the daemon writes it to an unnamed file (`O_TMPFILE`, `0400`) and runs `INTERPRETER [ARG] /dev/fd/3`, the `#!` line split like the kernel does. No arguments to the script. The dashboard shows the first 4 lines and a `[ view ]` button that shows the whole script, with line numbers, in place of the sections, for pending, running and past requests.

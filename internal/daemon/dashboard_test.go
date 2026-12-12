@@ -287,13 +287,13 @@ func TestDashboardExpandCollapse(t *testing.T) {
 	if rows = d.screen(); rowOf(rows, "Past (") < 0 || rowOf(rows, "Active (") < 0 {
 		t.Fatalf("esc should collapse:\n%s", strings.Join(rows, "\n"))
 	}
-	d.keys("p")
+	d.keys("\te")
 	if rows = d.screen(); rowOf(rows, "Active (") >= 0 {
-		t.Fatalf("p should expand Past:\n%s", strings.Join(rows, "\n"))
+		t.Fatalf("e should expand the focused Past:\n%s", strings.Join(rows, "\n"))
 	}
-	d.keys("p")
+	d.keys("e")
 	if rows = d.screen(); rowOf(rows, "Active (") < 0 {
-		t.Fatalf("p again should collapse:\n%s", strings.Join(rows, "\n"))
+		t.Fatalf("e again should collapse:\n%s", strings.Join(rows, "\n"))
 	}
 }
 
@@ -415,7 +415,7 @@ func TestDashboardScroll(t *testing.T) {
 	for i := range 30 {
 		d.finished(fmt.Sprintf("%08x", i), outcomeFailed, "exited with 1 after 1s")
 	}
-	d.keys("p")
+	d.keys("\te")
 	if rows := d.screen(); rowOf(rows, "0000001d") < 0 || rowOf(rows, "00000000") >= 0 || rowOf(rows, "lines ") < 0 || rowOf(rows, "more below") >= 0 {
 		t.Fatalf("want the newest at the end, in view:\n%s", strings.Join(d.screen(), "\n"))
 	}
@@ -445,7 +445,7 @@ func TestDashboardScroll(t *testing.T) {
 func TestDashboardSplitInput(t *testing.T) {
 	d := testDashboard(80, 24)
 	d.screen()
-	d.keys("a")
+	d.keys("e")
 	if rest := d.keys("j\x1b"); string(rest) != "\x1b" || d.expanded != secActive {
 		t.Fatalf("trailing ESC: rest %q, expanded %d", rest, d.expanded)
 	}
@@ -507,7 +507,7 @@ func TestDashboardPastClipsUntilExpanded(t *testing.T) {
 	if rowOf(rows, "more lines, expand Past") < 0 || rowOf(rows, "cwd:     /home/u/proj") < 0 {
 		t.Errorf("want a clipped command and the cwd:\n%s", strings.Join(rows, "\n"))
 	}
-	d.keys("p")
+	d.keys("\te")
 	if rows := d.screen(); rowOf(rows, "more lines") >= 0 || rowOf(rows, "cwd:     /home/u/proj") != 19 { // header, border, result, reason, 15 command lines
 		t.Errorf("want the whole command:\n%s", strings.Join(rows, "\n"))
 	}
@@ -590,7 +590,7 @@ func TestDashboardApproveDeny(t *testing.T) {
 	if rowOf(rows, "PENDING  aaaa1111") != rowOf(rows, "agent waiting for approval") {
 		t.Errorf("head doesn't say the agent waits:\n%s", strings.Join(rows, "\n"))
 	}
-	if rowOf(rows, "command: make test") > rowOf(rows, "code for aaaa1111: 4821   [ approve ]   [ deny ] ") {
+	if rowOf(rows, "command: make test") > rowOf(rows, "code for aaaa1111: 4821   [ (a)pprove ]   [ (d)eny ] ") {
 		t.Errorf("want the buttons with the code, after the command:\n%s", strings.Join(rows, "\n"))
 	}
 	if e := d.active[0]; d.wake.IsZero() || !d.wake.Equal(e.armed) {
@@ -611,14 +611,26 @@ func TestDashboardApproveDeny(t *testing.T) {
 		t.Fatalf("got %+v, want aaaa1111 approved and denied", f)
 	}
 
-	// Once the agent stops waiting, the buttons go.
+	// Once the agent stops waiting, only Deny stays.
 	d.detached("aaaa1111")
 	rows = d.screen()
-	if rowOf(rows, "code for aaaa1111: 4821   (not waited)") < 0 || rowOf(rows, "agent waiting") >= 0 || rowOf(rows, "the agent stopped waiting") < 0 {
+	if rowOf(rows, "code for aaaa1111: 4821   (not waited)   [ (d)eny ]") < 0 || rowOf(rows, "agent waiting") >= 0 || rowOf(rows, "the agent stopped waiting") < 0 {
 		t.Errorf("want the code not waited after detaching:\n%s", strings.Join(rows, "\n"))
 	}
-	if slices.ContainsFunc(d.buttons, func(b button) bool { return b.act != actToggle }) {
-		t.Errorf("buttons left after detaching: %+v", d.buttons)
+	if slices.ContainsFunc(d.buttons, func(b button) bool { return b.act == actApprove }) {
+		t.Errorf("approve left after detaching: %+v", d.buttons)
+	}
+	d.active[0].armed = time.Now().Add(-time.Second)
+	d.clickAction(t, actDeny)
+	if len(f.denied) != 2 {
+		t.Errorf("deny of a request not waited didn't go through: %+v", f)
+	}
+
+	// Once approved, neither shows.
+	d.approved("aaaa1111")
+	rows = d.screen()
+	if rowOf(rows, "code for aaaa1111: 4821   (approved, waiting for the agent to run it)") < 0 || slices.ContainsFunc(d.buttons, func(b button) bool { return b.act != actToggle }) {
+		t.Errorf("want no buttons once approved: %+v\n%s", d.buttons, strings.Join(rows, "\n"))
 	}
 }
 
@@ -640,7 +652,7 @@ func TestDashboardButtonsRearm(t *testing.T) {
 	}{
 		{"request above gained a note", func() { d.event("aaaa1111", "wrong code (attempt 1 of 3)") }},
 		{"request above left", func() { d.finished("aaaa1111", outcomeDropped, "cancelled") }},
-		{"hidden and shown again", func() { d.keys("p"); d.screen(); d.keys("\x1b") }},
+		{"hidden and shown again", func() { d.keys("\te"); d.screen(); d.keys("\x1b") }},
 	} {
 		d.screen()
 		d.find("bbbb2222").armed = time.Now().Add(-time.Second)
@@ -665,8 +677,8 @@ func TestDashboardNarrowButtons(t *testing.T) {
 		want  []string
 	}{
 		{minWidth, nil},
-		{45, []string{"[ approve ]"}},
-		{100, []string{"[ approve ]", "[ deny ]"}},
+		{45, []string{"[ (a)pprove ]"}},
+		{100, []string{"[ (a)pprove ]", "[ (d)eny ]"}},
 	} {
 		d := testDashboard(tc.width, 30)
 		p := testPending("aaaa1111", "ls")
@@ -703,7 +715,7 @@ func TestDashboardScript(t *testing.T) {
 	p.script = testScript(9) + "\tif x; then\x1b[2J\n"
 	d.request(p)
 	rows := d.screen()
-	at := rowOf(rows, "script:  10 lines   [ view ]")
+	at := rowOf(rows, "script:  10 lines   [ (v)iew ]")
 	if at < 0 || rowOf(rows, "command:") >= 0 {
 		t.Fatalf("want a script, not a command:\n%s", strings.Join(rows, "\n"))
 	}
@@ -791,5 +803,199 @@ func TestDashboardScriptViewRearms(t *testing.T) {
 	d.clickAction(t, actApprove)
 	if len(f.approved) > 0 {
 		t.Errorf("click on approve went through right after viewing the script")
+	}
+}
+
+// typeKeys types s, like keys, and runs what it queued.
+func (d *dashboard) typeKeys(s string) {
+	d.mu.Lock()
+	d.input([]byte(s))
+	todo := d.todo
+	d.todo = nil
+	d.mu.Unlock()
+	for _, f := range todo {
+		f()
+	}
+}
+
+// selectedRows returns the rows marked as the selected request's.
+func selectedRows(rows []string) []string {
+	var out []string
+	for _, r := range rows {
+		if strings.HasPrefix(r, "│▌") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestDashboardKeySelect(t *testing.T) {
+	d := testDashboard(80, 24)
+	for i := range 3 {
+		d.request(testPending(fmt.Sprintf("%08x", i), "ls"))
+	}
+	if sel := selectedRows(d.screen()); len(sel) > 0 {
+		t.Fatalf("selected before any key: %q", sel)
+	}
+	d.keys("j")
+	rows := d.screen()
+	if sel := selectedRows(rows); len(sel) == 0 || !strings.Contains(sel[0], "PENDING  00000000") || !strings.Contains(sel[len(sel)-1], "code for 00000000") {
+		t.Fatalf("j should select the first request:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("jj\x1b[B")
+	rows = d.screen()
+	if sel := selectedRows(rows); len(sel) == 0 || !strings.Contains(sel[0], "PENDING  00000002") || !strings.Contains(sel[len(sel)-1], "code for 00000002") {
+		t.Fatalf("want the last request selected, in view:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("k\x1b[A")
+	rows = d.screen()
+	if sel := selectedRows(rows); len(sel) == 0 || !strings.Contains(sel[0], "PENDING  00000000") {
+		t.Fatalf("want the first request selected, in view:\n%s", strings.Join(rows, "\n"))
+	}
+
+	// A selected request that leaves takes the selection with it.
+	d.finished("00000000", outcomeDropped, "cancelled")
+	if sel := selectedRows(d.screen()); len(sel) > 0 {
+		t.Errorf("selection moved to another request: %q", sel)
+	}
+	d.keys("k")
+	if d.selected[secActive] != "00000002" {
+		t.Errorf("k with nothing selected should select the last, got %q", d.selected[secActive])
+	}
+}
+
+func TestDashboardKeySelectPast(t *testing.T) {
+	d := testDashboard(80, 24)
+	d.request(testPending("aaaa1111", "ls"))
+	d.keys("j")
+	for i := range 6 {
+		id := fmt.Sprintf("%08x", i)
+		p := testPending(id, "/bin/sh")
+		p.script = testScript(2)
+		d.request(p)
+		d.finished(id, outcomeOK, "exited with 0")
+	}
+	d.event("-", "some notice")
+	d.screen()
+
+	// Past keeps its own selection, and skips notices.
+	pastSel := func(rows []string) []string { return selectedRows(rows[rowOf(rows, "Past ("):]) }
+	d.keys("\tk")
+	rows := d.screen()
+	if sel := pastSel(rows); len(sel) == 0 || !strings.Contains(sel[0], "00000005  ✔") {
+		t.Fatalf("k should select the newest past request:\n%s", strings.Join(rows, "\n"))
+	}
+	if d.selected[secActive] != "aaaa1111" {
+		t.Errorf("Active lost its selection: %q", d.selected[secActive])
+	}
+	d.keys("kkkk")
+	rows = d.screen()
+	if sel := pastSel(rows); len(sel) == 0 || !strings.Contains(sel[0], "00000001  ✔") {
+		t.Fatalf("want an older request selected, in view:\n%s", strings.Join(rows, "\n"))
+	}
+
+	// Past stays put while an older request is selected.
+	d.finished("00000009", outcomeOK, "exited with 0")
+	if after := d.screen(); !slices.Equal(after[13:len(after)-2], rows[13:len(rows)-2]) {
+		t.Errorf("Past moved while an older request is selected:\n%s", strings.Join(after, "\n"))
+	}
+
+	d.keys("v")
+	if rows := d.screen(); !strings.Contains(rows[1], " Script of 00000001 ") {
+		t.Fatalf("v should view the selected past script:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("\x1baa")
+	if h := d.screen(); !strings.Contains(h[len(h)-1], "can't approve 00000001") {
+		t.Errorf("a in Past: %q", h[len(h)-1])
+	}
+}
+
+func TestDashboardKeyApproveDeny(t *testing.T) {
+	defer func(old time.Duration) { armDelay = old }(armDelay)
+	armDelay = time.Hour
+	d := testDashboard(100, 40)
+	f := &fakeActions{}
+	d.act = f
+	p := testPending("aaaa1111", "make", "test")
+	p.waiting = true
+	d.request(p)
+	d.request(testPending("bbbb2222", "ls"))
+	help := func() string { rows := d.screen(); return rows[len(rows)-1] }
+
+	d.typeKeys("aa")
+	if len(f.approved) > 0 || !strings.Contains(help(), "select a request with j/k first") {
+		t.Fatalf("approved with nothing selected: %+v, %q", f, help())
+	}
+
+	d.typeKeys("j")
+	d.screen()
+	d.typeKeys("aa")
+	if len(f.approved) > 0 {
+		t.Fatalf("approved before the button armed: %+v", f)
+	}
+	if h := help(); !strings.Contains(h, "press a again to approve aaaa1111") {
+		t.Errorf("want the confirmation kept until the button arms: %q", h)
+	}
+	d.find("aaaa1111").armed = time.Now().Add(-time.Second)
+	d.screen()
+	d.typeKeys("a")
+	if !slices.Equal(f.approved, []string{"aaaa1111"}) {
+		t.Fatalf("got %+v, want aaaa1111 approved", f)
+	}
+
+	// Another key cancels; a single press only asks.
+	d.typeKeys("axa")
+	if len(f.approved) != 1 {
+		t.Errorf("approved without two presses in a row: %+v", f)
+	}
+	d.typeKeys("a")
+	if len(f.approved) != 2 {
+		t.Errorf("second press didn't approve: %+v", f)
+	}
+	d.typeKeys("dd")
+	if !slices.Equal(f.denied, []string{"aaaa1111"}) {
+		t.Errorf("got %+v, want aaaa1111 denied", f)
+	}
+
+	// A request that isn't waited can only be denied.
+	d.typeKeys("jaa")
+	if len(f.approved) != 2 || !strings.Contains(help(), "can't approve bbbb2222") {
+		t.Errorf("approved a request that isn't waited: %+v, %q", f, help())
+	}
+	d.find("bbbb2222").armed = time.Now().Add(-time.Second)
+	d.screen()
+	d.typeKeys("dd")
+	if !slices.Equal(f.denied, []string{"aaaa1111", "bbbb2222"}) {
+		t.Errorf("got %+v, want bbbb2222 denied", f)
+	}
+
+	// A confirmation doesn't carry over to a request that loses its buttons.
+	d.typeKeys("k")
+	d.screen()
+	d.typeKeys("a")
+	d.detached("aaaa1111")
+	if h := help(); strings.Contains(h, "press a again") {
+		t.Errorf("confirmation kept after the agent stopped waiting: %q", h)
+	}
+}
+
+func TestDashboardKeyView(t *testing.T) {
+	d := testDashboard(100, 30)
+	d.request(testPending("aaaa1111", "ls"))
+	p := testPending("bbbb2222", "/bin/sh")
+	p.script = testScript(3)
+	d.request(p)
+	d.screen()
+	d.keys("jv")
+	if rows := d.screen(); d.viewing != nil || !strings.Contains(rows[len(rows)-1], "aaaa1111 is not a script") {
+		t.Fatalf("v on a command should say so:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("jv")
+	if rows := d.screen(); !strings.Contains(rows[1], " Script of bbbb2222 ") {
+		t.Fatalf("v should view the selected script:\n%s", strings.Join(rows, "\n"))
+	}
+	d.keys("\x1b")
+	if rows := d.screen(); d.viewing != nil || rowOf(rows, "Active (2)") < 0 {
+		t.Errorf("esc didn't close the view:\n%s", strings.Join(rows, "\n"))
 	}
 }

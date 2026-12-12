@@ -167,6 +167,20 @@ type dashboard struct {
 	expanded section
 	focus    section
 	scroll   [2]int
+	// selected is the request selected in each section, if any; the keys act
+	// on the focused section's. Only the user's keys set it, and it clears
+	// when the request leaves the section, so the agent can't put another
+	// request under it. reveal scrolls the section to it in the next frame.
+	selected [2]string
+	reveal   [2]bool
+	// confirm is the approve or deny that a first a or d asked to confirm by
+	// pressing it again. id is empty if none.
+	confirm struct {
+		act action
+		id  string
+	}
+	// hint takes the help line's place until the next key.
+	hint string
 	// viewing is the request whose script fills the window, if any.
 	viewing    *entry
 	viewScroll int
@@ -456,6 +470,9 @@ func (d *dashboard) finished(id string, o outcome, format string, args ...any) {
 	if i := d.activeIndex(id); i >= 0 {
 		e = d.active[i]
 		d.active = slices.Delete(d.active, i, i+1)
+		if d.selected[secActive] == id {
+			d.selected[secActive] = ""
+		}
 	} else {
 		e = &entry{id: sanitize(id)}
 	}
@@ -614,6 +631,8 @@ type block struct {
 	code *entry
 	// view is the request whose body line viewLine gets a [ view ] button.
 	view *entry
+	// sel marks the selected request.
+	sel bool
 }
 
 func (b block) len() int {
@@ -778,11 +797,9 @@ func (d *dashboard) frame() []row {
 	}
 	avail := d.height - len(rows) - 1
 	top := len(rows)
-	help := " shift+drag select  a/p expand  esc collapse  n/N next/prev  g/G top/end"
 	switch {
 	case d.viewing != nil:
 		rows = append(rows, d.scriptBox(top, avail)...)
-		help = " shift+drag select  esc close  g/G top/end"
 	case d.expanded == secNone:
 		half := (avail + 1) / 2
 		rows = append(rows, d.box(secActive, top, half)...)
@@ -790,8 +807,42 @@ func (d *dashboard) frame() []row {
 	default:
 		rows = append(rows, d.box(d.expanded, top, avail)...)
 	}
-	rows = append(rows, row{left: clipSegs([]seg{{help, sgrDim}}, d.width)})
+	// A request that lost its button since the first key press can't be
+	// confirmed.
+	if d.confirm.id != "" && d.keyButton(d.confirm.act, d.confirm.id) < 0 {
+		d.confirm.id = ""
+	}
+	rows = append(rows, row{left: clipSegs([]seg{d.helpLine()}, d.width)})
 	return rows
+}
+
+// helpLine is the last row: what the keys do, or what the last one did.
+// d.mu must be held.
+func (d *dashboard) helpLine() seg {
+	switch {
+	case d.confirm.id != "":
+		k, verb := keyFor(d.confirm.act)
+		return seg{fmt.Sprintf(" press %s again to %s %s, any other key cancels", k, verb, d.confirm.id), "1;33"}
+	case d.hint != "":
+		return seg{" " + d.hint, "33"}
+	case d.viewing != nil:
+		return seg{" esc close  j/k scroll  g/G top/end  shift+drag select", sgrDim}
+	}
+	acts, expand := "aa approve  dd deny  v view", "e expand"
+	if d.focus == secPast {
+		acts = "v view"
+	}
+	if d.expanded != secNone {
+		expand = "e collapse"
+	}
+	return seg{" j/k select  " + acts + "  " + expand + "  tab switch  n/N next/prev  g/G top/end  shift+drag select", sgrDim}
+}
+
+func keyFor(act action) (key, verb string) {
+	if act == actApprove {
+		return "a", "approve"
+	}
+	return "d", "deny"
 }
 
 func (d *dashboard) header() row {
@@ -863,8 +914,32 @@ func (d *dashboard) box(sec section, top, h int) []row {
 	if sec == secPast && d.pastAtEnd {
 		d.scroll[sec] = maxScroll
 	}
+	revealed := false
+	if d.reveal[sec] {
+		d.reveal[sec] = false
+		if i := d.selIndex(sec); i >= 0 {
+			first, end := d.heads[sec][i], d.heads[sec][i]+blocks[i].len()
+			if blocks[i].gap {
+				end--
+			}
+			switch {
+			case end-first > inner || first < d.scroll[sec]:
+				d.scroll[sec] = first
+			case end > d.scroll[sec]+inner:
+				d.scroll[sec] = end - inner
+			}
+			revealed = true
+		}
+	}
 	d.scroll[sec] = min(max(d.scroll[sec], 0), maxScroll)
 	d.maxScroll[sec] = maxScroll
+	if sec == secPast && revealed {
+		d.pastAtEnd = d.scroll[sec] >= maxScroll
+	}
+	marker := sgrDim
+	if d.focus == sec {
+		marker = "1;36"
+	}
 	off := d.scroll[sec]
 	bi, li := 0, off
 	for bi < len(blocks) && li >= blocks[bi].len() {
@@ -874,6 +949,9 @@ func (d *dashboard) box(sec section, top, h int) []row {
 	for range inner {
 		r := row{left: []seg{{"│ ", border}}, right: []seg{{" │", border}}}
 		if bi < len(blocks) {
+			if b := blocks[bi]; b.sel && (!b.gap || li > 0) {
+				r.left = []seg{{"│", border}, {"▌", marker}}
+			}
 			if b := blocks[bi]; b.code != nil && li == b.len()-1 {
 				r.left = append(r.left, d.codeLine(b.code, cw, top+1+len(rows))...)
 			} else if li == b.viewRow() {
@@ -966,7 +1044,7 @@ func (e *entry) scriptView(w int) [][]seg {
 // viewButton adds a [ view ] button to line, on screen row y, if it fits in
 // w cells. Viewing changes nothing, so it needs no arming. d.mu must be held.
 func (d *dashboard) viewButton(line []seg, e *entry, w, y int) []seg {
-	const label = "[ view ]"
+	const label = "[ (v)iew ]"
 	segs := clipSegs(slices.Concat(line, []seg{{"   ", ""}, {label, sgrButton}}), w)
 	if n := len(segs); n > 0 && segs[n-1].text == label {
 		col0 := contentCol + segsLen(segs[:n-1])
@@ -981,7 +1059,7 @@ func (d *dashboard) activeBlocks(w int) []block {
 	}
 	blocks := make([]block, len(d.active))
 	for i, e := range d.active {
-		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.body(w, false, false)}
+		blocks[i] = block{gap: i > 0, head: e.activeHead(w), body: e.body(w, false, false), sel: e.id == d.selected[secActive]}
 		if e.script != nil {
 			blocks[i].view = e
 		}
@@ -1003,10 +1081,10 @@ func (d *dashboard) disarmHidden() {
 	}
 }
 
-// codeLine shows a pending request's code on screen row y, with Approve and
-// Deny buttons while the agent waits for it, else its state. The buttons
-// take clicks once they have stayed in place for armDelay; until then they're
-// dim. d.mu must be held.
+// codeLine shows a pending request's code on screen row y, with a Deny
+// button, and an Approve one while the agent waits for it. Once approved, it
+// shows that instead. The buttons take clicks once they have stayed in place
+// for armDelay; until then they're dim. d.mu must be held.
 func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 	type btn struct {
 		i     int
@@ -1015,12 +1093,8 @@ func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 		sgr   string
 	}
 	segs := []seg{{"code for " + e.id + ": ", "1"}, {e.code, "1;32"}}
-	if !e.waiting {
-		state := "   (not waited)"
-		if e.approved {
-			state = "   (approved, waiting for the agent to run it)"
-		}
-		return clipSegs(append(segs, seg{state, sgrDim}), w)
+	if e.approved {
+		return clipSegs(append(segs, seg{"   (approved, waiting for the agent to run it)", sgrDim}), w)
 	}
 	var btns []btn
 	add := func(act action, label, sgr string) {
@@ -1028,8 +1102,12 @@ func (d *dashboard) codeLine(e *entry, w, y int) []seg {
 		btns = append(btns, btn{len(segs), act, label, sgr})
 		segs = append(segs, seg{label, sgrDim})
 	}
-	add(actApprove, "[ approve ]", sgrApprove)
-	add(actDeny, "[ deny ]", sgrDeny)
+	if e.waiting {
+		add(actApprove, "[ (a)pprove ]", sgrApprove)
+	} else {
+		segs = append(segs, seg{"   (not waited)", sgrDim})
+	}
+	add(actDeny, "[ (d)eny ]", sgrDeny)
 	segs = clipSegs(segs, w)
 	for i, b := range btns {
 		if b.i >= len(segs) || segs[b.i].text != b.label {
@@ -1164,7 +1242,7 @@ func (d *dashboard) pastBlocks(w int) []block {
 	blocks := make([]block, len(d.past))
 	clip := d.expanded != secPast
 	for i, e := range d.past {
-		blocks[i] = block{gap: i > 0, head: e.pastHead(w)}
+		blocks[i] = block{gap: i > 0, head: e.pastHead(w), sel: !e.notice && e.id == d.selected[secPast]}
 		if !e.notice {
 			blocks[i].body = e.body(w, true, clip)
 		}
@@ -1311,16 +1389,31 @@ func (d *dashboard) inputOne(b []byte) int {
 }
 
 func (d *dashboard) key(k string) {
+	d.hint = ""
 	if d.viewing != nil {
 		d.viewKey(k)
 		return
 	}
+	// Any key but the same one again cancels a confirmation.
+	confirm := d.confirm
+	d.confirm.id = ""
 	page := max(d.areas[d.focus][1]-d.areas[d.focus][0]-1, 1)
 	switch k {
 	case "a":
-		d.toggle(secActive)
-	case "p":
-		d.toggle(secPast)
+		d.keyPress(actApprove, confirm.act == actApprove && confirm.id == d.selected[d.focus])
+	case "d":
+		d.keyPress(actDeny, confirm.act == actDeny && confirm.id == d.selected[d.focus])
+	case "v":
+		switch e := d.selectedEntry(); {
+		case e == nil:
+			d.hint = "select a request with j/k first"
+		case e.script == nil:
+			d.hint = e.id + " is not a script"
+		default:
+			d.viewing, d.viewScroll = e, 0
+		}
+	case "e":
+		d.toggle(d.focus)
 	case "esc":
 		d.expanded = secNone
 	case "\t", "csi:Z":
@@ -1330,9 +1423,9 @@ func (d *dashboard) key(k string) {
 	case "\x0c": // Ctrl-L: redraw everything
 		d.prev = nil
 	case "k", "csi:A":
-		d.scroll[d.focus]--
+		d.selectNext(-1)
 	case "j", "csi:B":
-		d.scroll[d.focus]++
+		d.selectNext(1)
 	case "csi:5~":
 		d.scroll[d.focus] -= page
 	case "csi:6~", " ":
@@ -1355,6 +1448,83 @@ func (d *dashboard) key(k string) {
 	}
 	d.scroll[d.focus] = max(d.scroll[d.focus], 0)
 	d.scrolled()
+}
+
+// entries returns sec's entries, one per block.
+func (d *dashboard) entries(sec section) []*entry {
+	if sec == secActive {
+		return d.active
+	}
+	return d.past
+}
+
+// selIndex returns the index of sec's selected request, or -1. d.mu must be
+// held.
+func (d *dashboard) selIndex(sec section) int {
+	id := d.selected[sec]
+	if id == "" {
+		return -1
+	}
+	return slices.IndexFunc(d.entries(sec), func(e *entry) bool { return !e.notice && e.id == id })
+}
+
+// selectedEntry returns the focused section's selected request, or nil.
+// d.mu must be held.
+func (d *dashboard) selectedEntry() *entry {
+	if i := d.selIndex(d.focus); i >= 0 {
+		return d.entries(d.focus)[i]
+	}
+	return nil
+}
+
+// selectNext moves the focused section's selection by delta requests,
+// skipping notices, or selects the first or last if none is. d.mu must be
+// held.
+func (d *dashboard) selectNext(delta int) {
+	sec, es := d.focus, d.entries(d.focus)
+	i := d.selIndex(sec)
+	if i < 0 && delta > 0 {
+		i = -1
+	} else if i < 0 {
+		i = len(es)
+	}
+	for j := i + delta; j >= 0 && j < len(es); j += delta {
+		if !es[j].notice {
+			d.selected[sec], d.reveal[sec] = es[j].id, true
+			return
+		}
+	}
+	// Already at the end: show it again.
+	d.reveal[sec] = true
+}
+
+// keyButton returns the index of request id's button for act in the last
+// frame, or -1. d.mu must be held.
+func (d *dashboard) keyButton(act action, id string) int {
+	return slices.IndexFunc(d.buttons, func(b button) bool { return b.act == act && b.id == id })
+}
+
+// keyPress handles a or d. The first press asks to press it again, which
+// clicks the selected request's button. Like a click, that only works on a
+// button on screen and armed; before it arms, the press is ignored and
+// confirm stays. d.mu must be held.
+func (d *dashboard) keyPress(act action, again bool) {
+	_, verb := keyFor(act)
+	e := d.selectedEntry()
+	if e == nil {
+		d.hint = "select a request with j/k first"
+		return
+	}
+	i := d.keyButton(act, e.id)
+	if i < 0 {
+		d.hint = fmt.Sprintf("can't %s %s: it has no %s button on screen", verb, e.id, verb)
+		return
+	}
+	d.confirm.act, d.confirm.id = act, e.id
+	if again && !time.Now().Before(d.buttons[i].armed) {
+		d.confirm.id = ""
+		d.press(d.buttons[i])
+	}
 }
 
 // viewKey handles a key while a script is viewed: Esc closes the view, the
