@@ -32,17 +32,20 @@ func (s *Server) handleExec(ctx context.Context, conn *net.UnixConn, req proto.R
 
 // await waits, on the connection of a `request --wait` client, for the user to
 // approve the request in the dashboard, then sends the client the code to run
-// it with exec. If the client goes away first, the request stays pending: its
-// code still works. gone is closed once the client goes away.
+// it with exec, or tells it the request was run with its code. If the client
+// goes away first, the request stays pending: its code still works. gone is
+// closed once the client goes away.
 func (s *Server) await(conn net.Conn, p *pending, gone <-chan struct{}) {
 	select {
 	case <-p.approval:
 		json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id, Code: p.code})
 	case <-p.ctx.Done():
 		s.mu.Lock()
-		why := p.why
+		why, ran := p.why, p.ran
 		s.mu.Unlock()
-		if why == "" {
+		if ran {
+			json.NewEncoder(conn).Encode(proto.RequestResponse{OK: true, ID: p.id, Ran: true})
+		} else if why == "" {
 			replyError(conn, "daemon shutting down")
 		} else {
 			replyError(conn, "request "+why)

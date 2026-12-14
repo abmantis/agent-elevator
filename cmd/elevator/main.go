@@ -33,6 +33,7 @@ usage:
       for the 4-digit code shown in the Agent Elevator terminal.
       With --wait, wait for the user to approve it in the Agent Elevator
       dashboard instead, then print the exec command, with the code, to run it.
+      If the request is run with its code meanwhile, the wait ends successfully.
       The request expires after 15m, or after --ttl (e.g. 2h, up to the
       daemon's --max-ttl), if it hasn't been run by then.
 
@@ -156,6 +157,10 @@ func runRequest(args []string) error {
 			code, err = client.RequestScriptWait(script, dir, *reason, *ttl, submitted)
 		} else {
 			code, err = client.RequestWait(argv, dir, *reason, *ttl, submitted)
+		}
+		if errors.Is(err, client.ErrRun) {
+			fmt.Printf("Request %s was run with its code by elevator exec.\n", id)
+			return nil
 		}
 		if err != nil {
 			return err

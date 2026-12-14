@@ -9,7 +9,7 @@ Lets sandboxed agents run commands outside their sandbox, as your user (not root
 
 To run a script, the agent runs `elevator request --script FILE` (or `--script -` to read it from stdin) instead. The daemon stores the script's content and runs that copy, so changing the file after you approved changes nothing.
 
-With `elevator request --wait`, the agent waits instead, and you click **Approve** in the dashboard: the daemon hands the code to the waiting request, and the agent runs `elevator exec` with it. No code to copy. If the wait is interrupted (e.g. the agent's tool call times out), the request stays pending and the code still works.
+With `elevator request --wait`, the agent waits instead, and you click **Approve** in the dashboard: the daemon hands the code to the waiting request, and the agent runs `elevator exec` with it. No code to copy. If the wait is interrupted (e.g. the agent's tool call times out), the request stays pending and the code still works. If the agent runs the request with the code (e.g. one you gave it) while waiting, the wait ends successfully.
 
 ## Install
 

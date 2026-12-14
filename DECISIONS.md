@@ -4,6 +4,13 @@ Each decision is listed under the date it was made, newest first. "Rejected: not
 
 ## 2026-12-14
 
+### A wait ends successfully when the request is run with its code
+
+When a request is run with its code (e.g. one the user gave the agent) while `request --wait` waits, the wait exits 0 and says so. The daemon marks its reply with `ran`.
+
+- Considerations: being run isn't a failure of the request; the command's own result comes from `exec`. An exit status of 1 showed up as a failed background task in the agent.
+- Rejected: telling agents to stop the wait before running `exec` with a code the user gave.
+
 ### Elevator icon
 
 The dashboard header and the terminal window title show 🛗 before "Agent Elevator"; the previous title is saved on start and restored on exit. Notifications use `assets/agent-elevator.svg`, which the Nix package installs into the hicolor icon theme and passes to `notify-send` by path; other builds use the icon name `agent-elevator`.

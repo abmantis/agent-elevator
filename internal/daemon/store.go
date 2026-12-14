@@ -36,7 +36,9 @@ type pending struct {
 	approval chan struct{}
 	// why says how the request stopped being pending, for a waiting client.
 	// Set by drop, guarded by s.mu.
-	why   string
+	why string
+	// ran is set when the request was run with its code. Guarded by s.mu.
+	ran   bool
 	timer *time.Timer
 	// ctx is done once the request is no longer pending or the daemon stops.
 	ctx  context.Context
@@ -157,6 +159,7 @@ func (s *Server) redeem(id, code string) (*pending, error) {
 	}
 
 	if subtle.ConstantTimeCompare([]byte(code), []byte(p.code)) == 1 {
+		p.ran = true
 		s.drop(p, "run with its code by elevator exec")
 		return p, nil
 	}

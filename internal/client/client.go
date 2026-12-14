@@ -60,10 +60,15 @@ func RequestScript(script, cwd, reason string, ttl time.Duration) (string, error
 	return submit(proto.Request{Script: script, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)})
 }
 
+// ErrRun is returned by RequestWait when the request was run with its code by
+// Exec instead of approved. Running it is not a failure.
+var ErrRun = errors.New("request run with its code by elevator exec")
+
 // RequestWait submits argv for approval, calls submitted with the request id,
 // and waits for the user to approve it in the daemon's dashboard. It returns
-// the code to run it with Exec. If the request is dropped instead (denied,
-// expired, cancelled), the error says why. ttl is as for Request.
+// the code to run it with Exec, or ErrRun if it was run with its code. If the
+// request is dropped instead (denied, expired, cancelled), the error says why.
+// ttl is as for Request.
 func RequestWait(argv []string, cwd, reason string, ttl time.Duration, submitted func(id string)) (string, error) {
 	return submitWait(proto.Request{Argv: argv, Cwd: cwd, Reason: reason, TTL: ttlSeconds(ttl)}, submitted)
 }
@@ -103,6 +108,9 @@ func submitWait(req proto.Request, submitted func(id string)) (string, error) {
 	}
 	if !resp.OK {
 		return "", errors.New(resp.Error)
+	}
+	if resp.Ran {
+		return "", ErrRun
 	}
 	return resp.Code, nil
 }

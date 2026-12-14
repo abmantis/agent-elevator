@@ -701,7 +701,7 @@ func TestRequestWaitDropped(t *testing.T) {
 	_, err = client.RequestWait([]string{"echo", "hi"}, "/", "", 0, func(id string) {
 		client.Exec(id, s.codeFor(t, id), &stdout, &bytes.Buffer{})
 	})
-	if err == nil || err.Error() != "request run with its code by elevator exec" || stdout.String() != "hi\n" {
+	if !errors.Is(err, client.ErrRun) || stdout.String() != "hi\n" {
 		t.Errorf("run with code: got %v, exec stdout %q", err, stdout.String())
 	}
 

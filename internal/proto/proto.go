@@ -37,7 +37,8 @@ type Request struct {
 	Script string `json:"script,omitempty"`
 	// Wait keeps an OpRequest connection open after the RequestResponse until
 	// the user approves the request in the dashboard. A second RequestResponse
-	// then carries the code for OpExec, or says why the request was dropped.
+	// then carries the code for OpExec, says the request was run with its code
+	// (Ran), or says why the request was dropped.
 	Wait bool `json:"wait,omitempty"`
 	// TTL is how long, in seconds, an OpRequest stays redeemable. 0 means the
 	// daemon's default.
@@ -50,6 +51,9 @@ type RequestResponse struct {
 	ID    string `json:"id,omitempty"`
 	Code  string `json:"code,omitempty"`
 	Error string `json:"error,omitempty"`
+	// Ran answers a waiting OpRequest whose request was run with its code by
+	// OpExec instead of approved.
+	Ran bool `json:"ran,omitempty"`
 }
 
 // Frame is one message of the stream answering an OpExec.
