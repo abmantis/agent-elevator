@@ -195,7 +195,7 @@ func (s *Server) notify(p *pending) {
 	// chosen action. SIGINT makes it close the notification, so once the request
 	// is no longer pending the button goes away.
 	cmd := exec.CommandContext(p.ctx, s.cfg.NotifySendPath,
-		"--app-name=Agent Elevator", "--action=copy="+label, "--", summary, markup.Replace(body))
+		"--app-name=Agent Elevator", "--icon="+s.cfg.NotifyIcon, "--action=copy="+label, "--", summary, markup.Replace(body))
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 5 * time.Second
 	var stderr bytes.Buffer

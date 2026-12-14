@@ -26,7 +26,12 @@
             "-w"
             "-X main.notifySendPath=${pkgs.libnotify}/bin/notify-send"
             "-X main.wlCopyPath=${pkgs.wl-clipboard}/bin/wl-copy"
+            "-X main.notifyIcon=${placeholder "out"}/share/icons/hicolor/scalable/apps/agent-elevator.svg"
           ];
+
+          postInstall = ''
+            install -Dm644 assets/agent-elevator.svg $out/share/icons/hicolor/scalable/apps/agent-elevator.svg
+          '';
 
           meta = {
             description = "Let sandboxed agents run commands outside their sandbox, gated by a one-time code";

@@ -2,6 +2,14 @@
 
 Each decision is listed under the date it was made, newest first. "Rejected: not recorded" means the alternatives weren't written down at the time.
 
+## 2026-12-14
+
+### Elevator icon
+
+The dashboard header and the terminal window title show 🛗 before "Agent Elevator"; the previous title is saved on start and restored on exit. Notifications use `assets/agent-elevator.svg`, which the Nix package installs into the hicolor icon theme and passes to `notify-send` by path; other builds use the icon name `agent-elevator`.
+
+- Rejected: not recorded.
+
 ## 2026-12-12
 
 ### Keyboard control of requests

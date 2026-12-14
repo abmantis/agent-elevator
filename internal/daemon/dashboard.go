@@ -51,11 +51,12 @@ const (
 )
 
 // Alternate screen, hidden cursor, no autowrap (an overlong line is clipped
-// instead of pushing the others down), and mouse clicks and wheel reported in
-// SGR encoding.
+// instead of pushing the others down), mouse clicks and wheel reported in SGR
+// encoding, and the window title, with the previous one saved and restored.
 const (
-	enterScreen = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
-	leaveScreen = "\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l"
+	enterScreen = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[22;0t\x1b]0;" + appTitle + "\x07"
+	leaveScreen = "\x1b[23;0t\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l"
+	appTitle    = "🛗 Agent Elevator"
 )
 
 const (
@@ -861,7 +862,7 @@ func (d *dashboard) header() row {
 	if running > 0 {
 		right = append(right, seg{"  ", ""}, seg{fmt.Sprintf("%d running", running), "1;36"}, seg{" ", ""})
 	}
-	left := clipSegs([]seg{{" Agent Elevator ", "1;7"}, {" " + d.socket, sgrDim}}, d.width-segsLen(right)-1)
+	left := clipSegs([]seg{{" " + appTitle + " ", "1;7"}, {" " + d.socket, sgrDim}}, d.width-segsLen(right)-1)
 	return row{left, right}
 }
 

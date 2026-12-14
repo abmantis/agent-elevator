@@ -37,6 +37,8 @@ type Config struct {
 	// NotifyCode includes the code in the notification.
 	NotifyCode     bool
 	NotifySendPath string
+	// NotifyIcon is the notification's icon: a file path or an icon name.
+	NotifyIcon string
 	// WlCopyPath is the wl-copy run by the notification's copy button.
 	WlCopyPath string
 	// Out is the user-facing terminal.
@@ -52,6 +54,7 @@ func DefaultConfig() Config {
 		MaxFailures:    5,
 		Notify:         true,
 		NotifySendPath: "notify-send",
+		NotifyIcon:     "agent-elevator",
 		WlCopyPath:     "wl-copy",
 		Out:            os.Stdout,
 	}
