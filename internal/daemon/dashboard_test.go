@@ -998,4 +998,8 @@ func TestDashboardKeyView(t *testing.T) {
 	if rows := d.screen(); d.viewing != nil || rowOf(rows, "Active (2)") < 0 {
 		t.Errorf("esc didn't close the view:\n%s", strings.Join(rows, "\n"))
 	}
+	d.keys("vq")
+	if rows := d.screen(); d.viewing != nil || rowOf(rows, "Active (2)") < 0 {
+		t.Errorf("q didn't close the view:\n%s", strings.Join(rows, "\n"))
+	}
 }

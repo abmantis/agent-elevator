@@ -827,7 +827,7 @@ func (d *dashboard) helpLine() seg {
 	case d.hint != "":
 		return seg{" " + d.hint, "33"}
 	case d.viewing != nil:
-		return seg{" esc close  j/k scroll  g/G top/end  shift+drag select", sgrDim}
+		return seg{" esc/q close  j/k scroll  g/G top/end  shift+drag select", sgrDim}
 	}
 	acts, expand := "aa approve  dd deny  v view", "e expand"
 	if d.focus == secPast {
@@ -1528,11 +1528,11 @@ func (d *dashboard) keyPress(act action, again bool) {
 	}
 }
 
-// viewKey handles a key while a script is viewed: Esc closes the view, the
+// viewKey handles a key while a script is viewed: Esc or q closes the view, the
 // others scroll it like a section.
 func (d *dashboard) viewKey(k string) {
 	switch k {
-	case "esc":
+	case "esc", "q":
 		d.viewing = nil
 	case "\x0c":
 		d.prev = nil

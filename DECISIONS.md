@@ -21,7 +21,7 @@ The dashboard header and the terminal window title show 🛗 before "Agent Eleva
 
 ### Keyboard control of requests
 
-`j` / `k` and the arrows select a request in the focused section (each section keeps its own selection; Past skips daemon notices). `v` views its script (`Esc` back); in Active, `a a` approves it and `d d` denies it. Line scrolling is left to the wheel and PgUp/PgDn. The first `a` or `d` asks to press it again, with no time limit; any other key cancels. A key press counts like a click on the selected request's button: only when that button is on screen and armed. `e` expands or collapses the focused section, replacing `a` / `p`. Buttons show their key: `[ (a)pprove ]`, `[ (d)eny ]`, `[ (v)iew ]`.
+`j` / `k` and the arrows select a request in the focused section (each section keeps its own selection; Past skips daemon notices). `v` views its script (`Esc` or `q` back); in Active, `a a` approves it and `d d` denies it. Line scrolling is left to the wheel and PgUp/PgDn. The first `a` or `d` asks to press it again, with no time limit; any other key cancels. A key press counts like a click on the selected request's button: only when that button is on screen and armed. `e` expands or collapses the focused section, replacing `a` / `p`. Buttons show their key: `[ (a)pprove ]`, `[ (d)eny ]`, `[ (v)iew ]`.
 
 - Considerations: the selection is a request id, set only by the user's keys and cleared when the request leaves its section, so the agent can't put another request under it. Requiring the button on screen and armed keeps the mouse rules (1 s in place, re-armed when it moves or shows again).
 - Rejected: `A` / `P` or keeping `p` for expanding; a time window for the second press; `r` for deny.
