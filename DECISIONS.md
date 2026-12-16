@@ -2,6 +2,15 @@
 
 Each decision is listed under the date it was made, newest first. "Rejected: not recorded" means the alternatives weren't written down at the time.
 
+## 2026-12-16
+
+### Program status for terminals (OSC 7501)
+
+The dashboard reports `state=blocked:kind=permission` (`app=agent-elevator`, message "N requests waiting for approval") while a request is pending and not yet approved, and `state=idle` otherwise; it writes a report only when it changes, and clears it on exit. Terminals that support the Program Status Protocol, like Rex, flag the tab.
+
+- Considerations: the message carries only the count, no agent text. Approved requests wait on the agent, not the user, so they don't count.
+- Rejected: not recorded.
+
 ## 2026-12-14
 
 ### A wait ends successfully when the request is run with its code

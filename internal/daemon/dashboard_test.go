@@ -1003,3 +1003,27 @@ func TestDashboardKeyView(t *testing.T) {
 		t.Errorf("q didn't close the view:\n%s", strings.Join(rows, "\n"))
 	}
 }
+
+func TestDashboardProgramStatus(t *testing.T) {
+	d := testDashboard(80, 24)
+	status := func() string {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.programStatus()
+	}
+	idle := "\x1b]7501;state=idle:app=agent-elevator\x1b\\"
+	if s := status(); s != idle {
+		t.Errorf("no requests: got %q", s)
+	}
+	d.request(testPending("aaaa1111", "ls"))
+	d.request(testPending("bbbb2222", "ls"))
+	// "2 requests waiting for approval"
+	if s, want := status(), "\x1b]7501;state=blocked:kind=permission:app=agent-elevator:msg=MiByZXF1ZXN0cyB3YWl0aW5nIGZvciBhcHByb3ZhbA==\x1b\\"; s != want {
+		t.Errorf("two pending: got %q, want %q", s, want)
+	}
+	d.approved("aaaa1111")
+	d.running("bbbb2222")
+	if s := status(); s != idle {
+		t.Errorf("approved and running: got %q", s)
+	}
+}

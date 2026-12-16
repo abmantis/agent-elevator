@@ -37,6 +37,8 @@ The socket is `$XDG_RUNTIME_DIR/agent-elevator/sock` (override with `AGENT_ELEVA
 
 In a terminal, the daemon shows a dashboard: **Active** (pending requests, each with its code after the command, and running commands) on top, **Past** below. A script request shows its first lines; `[ (v)iew ]` shows the whole script, with line numbers, until you press `Esc` or `q` or click `[ close ]`. `[ (d)eny ]` next to the code drops the request. While the agent waits (`request --wait`), `[ (a)pprove ]` hands the agent the code (the request then shows APPROVED until the agent runs it); otherwise the code is marked `(not waited)`. Click a section's `[ expand ]` button (or press `e`) to make it fill the window, and `[ collapse ]` (or `Esc`) to go back. `j` / `k` (or the arrows) select a request in the focused section; then `v` views its script and, in Active, `a a` approves it and `d d` denies it, like its buttons (only once they're on screen and armed). Scroll with the mouse wheel or PgUp/PgDn, jump to the next or previous request with `n` / `N` and to the top or end with `g` / `G`; `Tab` switches the section the keys act on. Hold Shift to select text. On exit it prints the past requests. Without a terminal (e.g. output redirected), it prints a log instead.
 
+The dashboard reports its status with the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), so terminals that support it, like Rex, flag its tab while a request waits for you.
+
 Each request also sends a desktop notification with a **Copy code** button that puts the code on the Wayland clipboard, ready to paste into the agent's chat.
 
 ## Sandbox setup (firejail)

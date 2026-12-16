@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math"
@@ -53,9 +54,10 @@ const (
 // Alternate screen, hidden cursor, no autowrap (an overlong line is clipped
 // instead of pushing the others down), mouse clicks and wheel reported in SGR
 // encoding, and the window title, with the previous one saved and restored.
+// Leaving also clears the program status (see programStatus).
 const (
 	enterScreen = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[22;0t\x1b]0;" + appTitle + "\x07"
-	leaveScreen = "\x1b[23;0t\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l"
+	leaveScreen = "\x1b]7501;state=clear\x1b\\\x1b[23;0t\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l"
 	appTitle    = "🛗 Agent Elevator"
 )
 
@@ -205,6 +207,8 @@ type dashboard struct {
 	// (which would clear a text selection in them).
 	prev  []string
 	prevW int
+	// status is the program status last written.
+	status string
 
 	redraw chan struct{}
 	quit   chan struct{}
@@ -386,10 +390,32 @@ func (d *dashboard) draw() {
 	d.mu.Lock()
 	d.width, d.height = w, h
 	frame := d.encode(d.frame())
+	if s := d.programStatus(); s != d.status {
+		d.status = s
+		frame = append(frame, s...)
+	}
 	d.mu.Unlock()
 	if len(frame) > 0 {
 		d.out.Write(frame)
 	}
+}
+
+// programStatus is the dashboard's report in the Program Status Protocol
+// (OSC 7501), which terminals like Rex use to flag a tab that needs the
+// user: blocked while a request waits for the user, idle otherwise. d.mu must
+// be held.
+func (d *dashboard) programStatus() string {
+	n := 0
+	for _, e := range d.active {
+		if e.started.IsZero() && !e.approved {
+			n++
+		}
+	}
+	if n == 0 {
+		return "\x1b]7501;state=idle:app=agent-elevator\x1b\\"
+	}
+	msg := base64.StdEncoding.EncodeToString([]byte(plural(n, "request") + " waiting for approval"))
+	return "\x1b]7501;state=blocked:kind=permission:app=agent-elevator:msg=" + msg + "\x1b\\"
 }
 
 func (d *dashboard) request(p *pending) {
