@@ -53,6 +53,7 @@ Add something like this to the agent's instructions:
 To run a command outside the sandbox, use `elevator request --wait [--cwd <dir>] --reason "<why>" -- <command> [args...]`.
 The command runs in the current directory, or in `--cwd` if given. Prefer using `--cwd` over `cd` or `git -C`.
 It waits for the user to approve it, then prints the `elevator exec <id> <code>` command to run it.
+Keep its full output: don't filter or discard it. It starts with the request id, which you need to run or cancel the request.
 Run the request in the background if you can, so the user can keep talking to you while it waits.
 If the user gives you a 4-digit code instead, or the wait gets interrupted, run `elevator exec <id> <code>` (ask the user for the code if needed).
 If you no longer need a pending request, run `elevator cancel <id>`.
